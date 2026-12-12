@@ -27,6 +27,8 @@ fi
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/bindings.sh"
 # shellcheck source=../lib/dashboard.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/dashboard.sh"
+# shellcheck source=../lib/claude.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/claude.sh"
 
 STATE_DIR=$(fleet_state_init "$SESSION") || exit 1
 
@@ -34,6 +36,9 @@ REFRESH="${FLEET_REFRESH:-2}"
 [[ "$REFRESH" =~ ^[1-9][0-9]*$ ]] || REFRESH=2
 # Git is slower than reading panes, so repo data is refreshed less often.
 GIT_MAX_AGE=6
+# Token counts are re-read from the transcript at most this often.
+USAGE_MAX_AGE=20
+
 
 # Colours and line-clearing only when drawing to a terminal.
 if [ -t 1 ]; then
@@ -58,6 +63,7 @@ NOW=0
 # Pane 0 is the monitor; every other pane in window 0 is an agent.
 P_IDX=()
 P_ID=()
+P_ACTIVE=()
 P_PATH=()
 P_TITLE=()
 MON_W=80
@@ -68,6 +74,7 @@ read_panes() {
   local idx id active zoomed w h path title seen=0 n
   P_IDX=()
   P_ID=()
+  P_ACTIVE=()
   P_PATH=()
   P_TITLE=()
   # Fields are split on "|". The path comes last so it may contain one. Titles
@@ -88,6 +95,7 @@ read_panes() {
     fi
     P_IDX+=("$idx")
     P_ID+=("$id")
+    P_ACTIVE+=("$active")
     P_PATH+=("$path")
     P_TITLE+=("")
   done < <(tmux list-panes -t "$SESSION:0" -F \
@@ -130,7 +138,7 @@ refresh_git() {
   REPO_SUM=()
   REPO_FILES=()
   REPO_GRAPH=()
-  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
     path="${P_PATH[$i]}"
     [ -d "$path" ] || continue
     top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null) || continue
@@ -158,6 +166,18 @@ CLIP=""
 AGENT_ROWS=()
 N_WORKING=0
 N_WAITING=0
+OUT_TOTAL=0
+# Per agent, by position in the pane list. Rebuilt on every tick.
+A_STATE=()
+A_ACT=()
+A_IDLE=()
+A_SID=()
+# Per agent, by pane index. Kept between ticks.
+U_SID=()
+U_AT=()
+U_MT=()
+U_CTX=()
+U_OUT=()
 
 # Cut a plain string to N columns. Result in CLIP (no subshell).
 clip() {
@@ -195,13 +215,89 @@ put_graph_line() {
   fi
 }
 
-# Read every agent's screen and fill AGENT_ROWS, N_WORKING and N_WAITING.
+# Read every agent's screen and session record. Fills the A_* arrays and the
+# counters.
 collect_agents() {
-  local i idx pos name task text state activity age mtime label colour
-  local compact=0
-  AGENT_ROWS=()
+  local i idx pos text state activity mtime sess status sid spane sstatus ssid
+  A_STATE=()
+  A_ACT=()
+  A_IDLE=()
+  A_SID=()
   N_WORKING=0
   N_WAITING=0
+  sess=$(fleet_claude_sessions "$SESSION")
+
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    idx="${P_IDX[$i]}"
+    pos=$((i + 1))
+    # State comes from the bottom of the screen only, so an old prompt further
+    # up cannot be mistaken for a live one.
+    text=$(tmux capture-pane -p -t "$SESSION:0.$idx" 2>/dev/null | fleet_pane_tail 40)
+    state=$(fleet_pane_state "$(tail -n 15 <<< "$text")")
+
+    # Claude Code's own busy/idle record beats reading the screen. A prompt
+    # on screen still wins: the record does not say the agent is blocked.
+    status="-"
+    sid=""
+    if [ -n "$sess" ]; then
+      while read -r spane sstatus ssid; do
+        if [ "$spane" = "${P_ID[$i]}" ]; then
+          status="$sstatus"
+          sid="$ssid"
+        fi
+      done <<< "$sess"
+    fi
+    if [ "$state" != "waiting" ]; then
+      case "$status" in
+        busy) state=working ;;
+        idle) state=idle ;;
+      esac
+    fi
+    activity=$(fleet_pane_activity "$text" "$state")
+
+    case "$state" in
+      working) N_WORKING=$((N_WORKING + 1)) ;;
+      waiting) N_WAITING=$((N_WAITING + 1)) ;;
+    esac
+
+    mtime=$(fleet_mtime "$STATE_DIR/agent-$idx.log")
+    if [ -n "$mtime" ] && [ "$NOW" -ge "$mtime" ]; then
+      A_IDLE+=("$((NOW - mtime))")
+    else
+      A_IDLE+=("")
+    fi
+    A_STATE+=("$state")
+    A_ACT+=("$activity")
+    A_SID+=("$sid")
+  done
+}
+
+# Re-read an agent's token counts when its transcript has changed.
+refresh_usage() {
+  local idx="$1" sid="$2" file mt ctx out
+  [ -n "$sid" ] || return 0
+  if [ "${U_SID[$idx]}" = "$sid" ] && [ $((NOW - ${U_AT[$idx]:-0})) -lt "$USAGE_MAX_AGE" ]; then
+    return 0
+  fi
+  U_AT[idx]="$NOW"
+  file=$(fleet_claude_transcript_by_id "$sid") || return 0
+  mt=$(fleet_mtime "$file")
+  if [ "${U_SID[$idx]}" = "$sid" ] && [ "${U_MT[$idx]}" = "$mt" ]; then
+    return 0
+  fi
+  U_SID[idx]="$sid"
+  U_MT[idx]="$mt"
+  read -r ctx out <<< "$(fleet_usage "$file")"
+  U_CTX[idx]="$ctx"
+  U_OUT[idx]="$out"
+}
+
+# Turn the collected agent data into screen rows.
+build_agent_rows() {
+  local i idx pos name task state label colour usage
+  local compact=0
+  AGENT_ROWS=()
+  OUT_TOTAL=0
   # Three rows per agent when there is room, one when there is not.
   if [ $((${#P_IDX[@]} * 3 + 10)) -gt "$MAX_ROWS" ]; then
     compact=1
@@ -212,38 +308,35 @@ collect_agents() {
     pos=$((i + 1))
     name=$(agent_name "$idx" "$pos")
     task=$(fleet_pane_task "${P_TITLE[$i]}" "$HOST")
-    # State comes from the bottom of the screen only, so an old prompt further
-    # up cannot be mistaken for a live one.
-    text=$(tmux capture-pane -p -t "$SESSION:0.$idx" 2>/dev/null | fleet_pane_tail 40)
-    state=$(fleet_pane_state "$(tail -n 15 <<< "$text")")
-    activity=$(fleet_pane_activity "$text" "$state")
+    state="${A_STATE[$i]}"
 
     case "$state" in
       working)
-        N_WORKING=$((N_WORKING + 1))
         colour="$GREEN"
         label="● working"
         ;;
       waiting)
-        N_WAITING=$((N_WAITING + 1))
         colour="$YELLOW"
         label="◆ needs you"
         ;;
       *)
         colour="$DIM"
         label="○ idle"
-        mtime=$(fleet_mtime "$STATE_DIR/agent-$idx.log")
-        if [ -n "$mtime" ] && [ "$NOW" -ge "$mtime" ]; then
-          age=$(fleet_age $((NOW - mtime)))
-          label="○ idle $age"
-        fi
+        [ -n "${A_IDLE[$i]}" ] && label="○ idle $(fleet_age "${A_IDLE[$i]}")"
         ;;
     esac
 
-    clip "$name${task:+ · $task}" "$((MON_W - 22))"
-    AGENT_ROWS+=("  ${CYAN}[$pos]${NC} ${colour}$(printf '%-13s' "$label")${NC} ${BOLD}${CLIP}${NC}")
+    usage=""
+    refresh_usage "$idx" "${A_SID[$i]}"
+    if [ "${U_SID[$idx]}" = "${A_SID[$i]}" ] && [ -n "${U_CTX[$idx]}" ]; then
+      usage="  ctx $(fleet_tokens "${U_CTX[$idx]}") · out $(fleet_tokens "${U_OUT[$idx]}")"
+      OUT_TOTAL=$((OUT_TOTAL + ${U_OUT[$idx]:-0}))
+    fi
+
+    clip "$name${task:+ · $task}" "$((MON_W - 22 - ${#usage}))"
+    AGENT_ROWS+=("  ${CYAN}[$pos]${NC} ${colour}$(printf '%-13s' "$label")${NC} ${BOLD}${CLIP}${NC}${DIM}${usage}${NC}")
     if [ "$compact" = 0 ]; then
-      clip "${activity:-—}" "$((MON_W - 8))"
+      clip "${A_ACT[$i]:-—}" "$((MON_W - 8))"
       AGENT_ROWS+=("      ${DIM}${CLIP}${NC}")
       AGENT_ROWS+=("")
     fi
@@ -253,7 +346,7 @@ collect_agents() {
 put_repo() {
   local r="$1" budget="$2"
   local top="${REPO_TOP[$r]}" files="${REPO_FILES[$r]}" graph="${REPO_GRAPH[$r]}"
-  local branch staged modified untracked ahead behind bits="" line
+  local branch="" staged="" modified="" untracked="" ahead="" behind="" bits="" line
   local nfiles=0 fmax shown=0 grows
 
   read -r branch staged modified untracked ahead behind <<< "${REPO_SUM[$r]}"
@@ -315,13 +408,14 @@ draw() {
   MAX_ROWS=$((MON_H - 1))
   [ "$ONCE" = 1 ] && MAX_ROWS=200
 
-  collect_agents
+  build_agent_rows
 
   n=${#P_IDX[@]}
   summary="$n agent"
   [ "$n" = 1 ] || summary="${summary}s"
   [ "$N_WORKING" -gt 0 ] && summary="$summary · ${GREEN}$N_WORKING working${NC}"
   [ "$N_WAITING" -gt 0 ] && summary="$summary · ${YELLOW}$N_WAITING need you${NC}"
+  [ "$OUT_TOTAL" -gt 0 ] && summary="$summary · ${DIM}out $(fleet_tokens "$OUT_TOTAL")${NC}"
 
   title="${BOLD}Fleet Control Center${NC}"
   [ -n "$FLEET_NAME" ] && title="$title  ${CYAN}${FLEET_NAME}${NC}"
@@ -366,7 +460,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · f focus · g graph · d diff · s files · l logs · m mouse · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -381,6 +475,7 @@ tick() {
   NOW=$(date +%s)
   read_panes || return 1
   [ "$HIDDEN" = 1 ] && [ "$ONCE" = 0 ] && return 0
+  collect_agents
   if [ $((NOW - GIT_AT)) -ge "$GIT_MAX_AGE" ]; then
     refresh_git
   fi
@@ -432,19 +527,20 @@ view_help() {
   view_begin
   echo -e "${BOLD}Fleet Control Center${NC}  ─  Session: ${CYAN}$SESSION${NC}"
   echo ""
-  echo -e "  ${CYAN}1-9${NC}  zoom into an agent"
-  echo -e "  ${CYAN}F2${NC}   return here from any agent (works inside Claude)"
+  echo -e "  ${CYAN}1-9${NC}  zoom into an agent            ${CYAN}F2${NC}  return here from any agent"
   echo -e "  ${CYAN}f${NC}    focus an agent without zooming"
+  echo ""
   echo -e "  ${CYAN}g${NC}    full git graph of a repo"
   echo -e "  ${CYAN}d${NC}    diff of an agent's work tree against HEAD"
   echo -e "  ${CYAN}s${NC}    changed files per agent, with overlap warnings"
-  echo -e "  ${CYAN}l${NC}    page through an agent's log"
-  echo -e "  ${CYAN}m${NC}    toggle mouse (off = select text, on = click panes)"
-  echo -e "  ${CYAN}r${NC}    refresh now"
+  echo -e "  ${CYAN}l${NC}    what an agent was asked, what it said and what it ran"
+  echo ""
+  echo -e "  ${CYAN}m${NC}    toggle mouse       ${CYAN}r${NC}  refresh now"
   echo ""
   echo -e "  ${GREEN}● working${NC}     the agent is running a turn"
   echo -e "  ${YELLOW}◆ needs you${NC}   it is waiting on a question or a permission prompt"
   echo -e "  ${DIM}○ idle 5m${NC}     nothing on its screen has changed for that long"
+  echo -e "  ${DIM}ctx / out${NC}     tokens the agent is carrying now / has written in total"
   echo ""
   echo -e "${DIM}  Inside an agent: scroll-wheel scrolls history, drag selects + auto-copies${NC}"
   echo -e "${DIM}  The screen redraws every ${REFRESH}s. Set FLEET_REFRESH to change that.${NC}"

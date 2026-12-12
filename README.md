@@ -10,6 +10,7 @@ A tmux control center for running several Claude Code agents side by side. One p
 
 - **Live dashboard.** The monitor redraws every two seconds. Each agent shows as working, waiting on you, or idle (and for how long), with its current task and its latest line of output. Below that, each repo shows its branch, changed files and commit graph.
 - **One worktree per agent.** `fleet --isolate` gives every agent its own git worktree and branch, so they never overwrite each other's edits.
+- **Token counts.** Each agent shows how much context it is carrying and how much it has written.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
 - **Launcher.** `fleet` asks how many agents you want and what they should work on, then builds a tmux session with the monitor on the left and agents stacked on the right.
 - **Phase mode.** Pick a markdown plan, select its `### Phase` sections, and each agent starts with that phase as its prompt.
@@ -27,7 +28,7 @@ TODO: an honest comparison with subagents, background agents and worktrees in Cl
 - bash, git and tmux 3.0 or newer
 - [fzf](https://github.com/junegunn/fzf) and [bat](https://github.com/sharkdp/bat)
 - [Claude Code](https://claude.com/claude-code) available as `claude`
-- `jq` for the verify hook and the readable agent logs
+- `jq` for the verify hook, readable agent logs and token counts
 
 ## Setup
 
@@ -96,6 +97,8 @@ The dashboard reads each agent's state from what is on its screen:
 | `◆ needs you` | It is waiting on a question or a permission prompt |
 | `○ idle 5m` | Nothing on its screen has changed for that long |
 
+Where Claude Code records an agent as busy or idle, that record is used instead of the screen. A prompt on screen still counts as `needs you`.
+
 ### Isolation
 
 Without `--isolate`, all agents edit the same checkout. With it, agent N works in `../wt-<repo>-<id>-N` on a new branch `fleet-<id>-N` cut from the current `HEAD`. The monitor then shows one repo section per agent, and `s` warns about any file changed in more than one worktree, which is a merge conflict in the making.
@@ -106,6 +109,10 @@ Worktrees are not removed when the fleet ends, because they hold the agents' wor
 git worktree remove ../wt-myrepo-12345-1
 git branch -d fleet-12345-1
 ```
+
+### Token counts
+
+`ctx` is the size of the agent's latest request, a measure of how full its context is. `out` is the total it has written. Both come from Claude Code's transcript. The monitor shows counts, not prices.
 
 Set `FLEET_REFRESH` to a whole number of seconds to change the redraw interval. While you are zoomed into an agent the monitor is off screen and does no work. `fleet-monitor <session> --once` prints a single frame and exits, which is handy in scripts.
 
@@ -172,7 +179,7 @@ State is removed when the session ends. Anything left behind by a crash is clear
 
 - **tmux key bindings are server-wide.** The monitor binds `F2`, the mouse wheel and drag-to-copy in the root table, which affects your other tmux sessions until the server restarts.
 - **Agent state is a screen reading.** Working, waiting and idle are detected from text Claude Code prints. A change to its interface can make an agent show as idle until the patterns in `lib/dashboard.sh` are updated. Other programs in a pane always show as idle.
-- **Readable logs depend on Claude Code's files.** The log view finds an agent's transcript through `~/.claude/sessions` and `~/.claude/projects`, which are not a documented interface. If their layout changes, the view falls back to the raw pane log.
+- **Several features depend on Claude Code's files.** Busy and idle status, readable logs and token counts find an agent's session and transcript through `~/.claude/sessions` and `~/.claude/projects`, which are not a documented interface. If their layout changes, status falls back to reading the screen, logs fall back to the raw pane log, and token counts disappear.
 - **No config file.** The launcher takes flags, but there is no way yet to save defaults.
 - **The key bindings stay registered until the tmux server restarts.** They only act inside fleet sessions (see [Key bindings and your other tmux sessions](#key-bindings-and-your-other-tmux-sessions)), but `tmux list-keys` will still show the wrappers after a fleet ends.
 - **The launcher is interactive only.** There are no flags or config file yet.
