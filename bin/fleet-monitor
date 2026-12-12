@@ -622,7 +622,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · D digest · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -705,6 +705,7 @@ view_help() {
   echo -e "  ${CYAN}s${NC}    changed files per agent, with overlap warnings"
   echo -e "  ${CYAN}l${NC}    what an agent was asked, what it said and what it ran"
   echo -e "  ${CYAN}o${NC}    open a repo's pull request in the browser"
+  echo -e "  ${CYAN}D${NC}    write a digest of the session: asks, commits, pull requests"
   echo ""
   echo -e "  ${CYAN}n${NC}    toggle desktop alerts       ${CYAN}m${NC}  toggle mouse       ${CYAN}r${NC}  refresh now"
   echo ""
@@ -920,6 +921,71 @@ open_pr() {
     xdg-open "$url" >/dev/null 2>&1 &
   fi
   flash "Opened PR #$num"
+}
+
+# Write a markdown digest of the whole session and print its path.
+write_digest() {
+  local dir file i idx pos started top file_t r branch rest
+  dir="${XDG_DATA_HOME:-$HOME/.local/share}/panefleet/digests"
+  mkdir -p "$dir" || return 1
+  file="$dir/$(tr -c 'A-Za-z0-9._-' '-' <<< "${FLEET_NAME:-$SESSION}" | sed 's/-*$//')-$(date +%Y%m%d-%H%M).md"
+  started=$(tmux display-message -t "$SESSION" -p '#{session_created}' 2>/dev/null)
+  {
+    echo "# Fleet digest: ${FLEET_NAME:-$SESSION}"
+    echo ""
+    echo "Session \`$SESSION\`, written $(date '+%Y-%m-%d %H:%M')."
+    echo ""
+    for ((r = 0; r < ${#REPO_TOP[@]}; r++)); do
+      top="${REPO_TOP[$r]}"
+      read -r branch rest <<< "${REPO_SUM[$r]}"
+      : "$rest"
+      echo "## Repo: ${top##*/} (\`${branch:-?}\`)"
+      echo ""
+      echo "Commits since the fleet started:"
+      echo ""
+      if [[ "$started" =~ ^[0-9]+$ ]]; then
+        # shellcheck disable=SC2016  # backticks are markdown, not a command
+        git -C "$top" log --all --since="@$started" --format='- `%h` %s (%an)' 2>/dev/null | head -n 50
+      fi
+      echo ""
+      echo "Uncommitted changes:"
+      echo ""
+      echo '```'
+      git -C "$top" status --short 2>/dev/null | head -n 40
+      echo '```'
+      echo ""
+    done
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+      idx="${P_IDX[$i]}"
+      pos=$((i + 1))
+      echo "## Agent $pos: $(agent_name "$idx" "$pos")"
+      echo ""
+      if [ "${U_SID[$idx]}" = "${A_SID[$i]}" ] && [ -n "${U_CTX[$idx]}" ]; then
+        echo "Tokens: context $(fleet_tokens "${U_CTX[$idx]}"), written $(fleet_tokens "${U_OUT[$idx]}")."
+        echo ""
+      fi
+      if file_t=$(fleet_claude_transcript_by_id "${A_SID[$i]}"); then
+        fleet_digest_agent "$file_t"
+      else
+        echo "_No transcript found for this pane._"
+      fi
+      echo ""
+    done
+  } > "$file"
+  echo "$file"
+}
+
+view_digest() {
+  local file
+  view_begin
+  echo -e "${DIM}  Writing digest...${NC}"
+  if file=$(write_digest); then
+    less -R "$file"
+    flash "Digest saved: $file"
+  else
+    flash "${RED}Could not write the digest${NC}"
+  fi
+  view_end
 }
 
 view_graph() {
@@ -1209,6 +1275,9 @@ while true; do
       ;;
     o)
       open_pr
+      ;;
+    D)
+      view_digest
       ;;
     n)
       if [ "$(cat "$NOTIFY_FILE" 2>/dev/null)" = "on" ]; then

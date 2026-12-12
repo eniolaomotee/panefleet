@@ -78,6 +78,18 @@ JSONL
   [ -z "$(fleet_tokens x)" ]
 }
 
+@test "digest lists asks, tool calls, pull requests and the last message" {
+  write_transcript s-1
+  run fleet_digest_agent "$CLAUDE_CONFIG_DIR/projects/-demo/s-1.jsonl"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"**Asked (1):**"* ]]
+  [[ "$output" == *"fix the login bug"* ]]
+  [[ "$output" == *"**Tool calls:** 1"* ]]
+  [[ "$output" == *"- https://github.com/o/r/pull/7"* ]]
+  [[ "$output" == *"All tests pass."* ]]
+  [[ "$output" != *"subagent"* ]]
+}
+
 @test "transition: alert when an agent starts waiting or finishes, not otherwise" {
   [ "$(fleet_transition working waiting)" = "needs" ]
   [ "$(fleet_transition idle waiting)" = "needs" ]

@@ -73,3 +73,38 @@ fleet_tokens() {
     echo "$((n / 1000000)).$(((n % 1000000) / 100000))M"
   fi
 }
+
+# Print a markdown summary of one transcript: what was asked, how much work
+# was done, pull requests opened, and the agent's last message.
+fleet_digest_agent() {
+  local file="$1"
+  command -v jq >/dev/null 2>&1 || return 1
+  jq -n -r '
+    def hhmm:
+      (.timestamp // "") as $t
+      | if $t == "" then "--:--"
+        else ($t | sub("\\.[0-9]+Z$"; "Z") | fromdate | strflocaltime("%H:%M")) end;
+    def usertext:
+      (.message.content
+        | if type == "string" then .
+          else (map(select(.type == "text") | .text) | join("\n")) end);
+    [inputs] as $all
+    | [$all[] | select(.type == "user" and .isMeta != true and .isSidechain != true)
+       | {t: hhmm, text: usertext}
+       | select(.text != "")
+       | select(.text | test("^<(system-reminder|local-command|command-)") | not)] as $asks
+    | [$all[] | select(.type == "assistant" and .isSidechain != true)
+       | .message.content[]?] as $blocks
+    | ([$blocks[] | select(.type == "tool_use")] | length) as $tools
+    | ([$blocks[] | select(.type == "text") | .text] | last // "") as $last
+    | ([$all[] | select(.type == "pr-link") | .prUrl // empty] | unique) as $prs
+    | "**Asked (\($asks | length)):**",
+      ($asks[] | "- \(.t) \(.text | gsub("\n"; " ") | if length > 200 then .[0:200] + "…" else . end)"),
+      "",
+      "**Tool calls:** \($tools)",
+      (if ($prs | length) > 0 then "", "**Pull requests:**", ($prs[] | "- \(.)") else empty end),
+      "",
+      "**Last message:**",
+      "",
+      (if $last == "" then "_none yet_" else $last end)' "$file" 2>/dev/null
+}
