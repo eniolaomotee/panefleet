@@ -137,3 +137,44 @@ start_agent_fleet() {
   [[ "$output" != *"ctx "* ]]
 }
 
+@test "y answers a waiting agent and p types a prompt into its pane" {
+  E2E_TMPDIR="$(mktemp -d /tmp/pf.XXXXXX)"
+  export TMUX_TMPDIR="$E2E_TMPDIR"
+  unset TMUX
+  tmux new-session -d -s fleet-4444 -x 140 -y 40 "'$BIN/fleet-monitor' fleet-4444"
+  tmux split-window -t fleet-4444:0 \
+    "printf ' Do you want to proceed?\n Esc to cancel\n'; cat > '$WORK/typed.txt'"
+  for _ in $(seq 1 100); do
+    tmux capture-pane -p -t fleet-4444:0.0 | grep -q 'needs you' && break
+    sleep 0.1
+  done
+  tmux capture-pane -p -t fleet-4444:0.0 | grep -q 'needs you'
+
+  # y shows the question, the second y sends Enter to the agent.
+  tmux send-keys -t fleet-4444:0.0 y
+  for _ in $(seq 1 50); do
+    tmux capture-pane -p -t fleet-4444:0.0 | grep -q 'accept the highlighted choice' && break
+    sleep 0.1
+  done
+  [ ! -s "$WORK/typed.txt" ]
+  tmux send-keys -t fleet-4444:0.0 y
+  for _ in $(seq 1 50); do
+    [ "$(wc -l < "$WORK/typed.txt" | tr -d ' ')" = "1" ] && break
+    sleep 0.1
+  done
+  [ "$(wc -l < "$WORK/typed.txt" | tr -d ' ')" = "1" ]
+
+  # With one agent, p goes straight to the text.
+  sleep 1
+  tmux send-keys -t fleet-4444:0.0 p
+  for _ in $(seq 1 50); do
+    tmux capture-pane -p -t fleet-4444:0.0 | grep -q 'Type the prompt' && break
+    sleep 0.1
+  done
+  tmux send-keys -t fleet-4444:0.0 "run the tests" Enter
+  for _ in $(seq 1 50); do
+    grep -q '^run the tests$' "$WORK/typed.txt" && break
+    sleep 0.1
+  done
+  grep -q '^run the tests$' "$WORK/typed.txt"
+}

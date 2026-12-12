@@ -3,7 +3,8 @@
 # Fleet Monitor v8 - Live Control Center
 # ==============================
 # Redraws every few seconds with what each agent is doing and the state of
-# the repos they work in. Keys open detail views (graph, diff, files, logs).
+# the repos they work in. Keys open detail views (graph, diff, files, logs),
+# and send prompts and approvals to agents.
 #
 # Usage: fleet-monitor <tmux-session-name> [--once]
 #   --once   print one frame and exit, without touching key bindings
@@ -228,6 +229,15 @@ put_graph_line() {
   else
     put "  ${DIM}${line}${NC}"
   fi
+}
+
+# Type a prompt into an agent's pane and submit it.
+send_prompt() {
+  local idx="$1" text="$2"
+  tmux send-keys -t "$SESSION:0.$idx" -l -- "$text" 2>/dev/null || return 1
+  # Give the agent's input box a moment to take the text before Enter.
+  sleep 0.3
+  tmux send-keys -t "$SESSION:0.$idx" Enter 2>/dev/null
 }
 
 # Read every agent's screen and session record. Fills the A_* arrays and the
@@ -490,7 +500,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · p prompt · y approve · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -562,6 +572,9 @@ view_help() {
   echo -e "  ${CYAN}1-9${NC}  zoom into an agent            ${CYAN}F2${NC}  return here from any agent"
   echo -e "  ${CYAN}f${NC}    focus an agent without zooming"
   echo ""
+  echo -e "  ${CYAN}p${NC}    send a prompt to one agent or to all of them"
+  echo -e "  ${CYAN}y${NC}    answer an agent that is waiting on a permission prompt"
+  echo ""
   echo -e "  ${CYAN}g${NC}    full git graph of a repo"
   echo -e "  ${CYAN}d${NC}    diff of an agent's work tree against HEAD"
   echo -e "  ${CYAN}s${NC}    changed files per agent, with overlap warnings"
@@ -579,6 +592,104 @@ view_help() {
   echo -e "${DIM}  To quit fleet entirely: tmux kill-session -t $SESSION${NC}"
   echo ""
   pause
+  view_end
+}
+
+# ── Talking to agents ──
+
+view_prompt() {
+  local pick="" text="" i sent=0
+  local targets=()
+  view_begin
+  echo -e "${BOLD}Send a prompt${NC}"
+  echo ""
+  if [ "${#P_IDX[@]}" -eq 0 ]; then
+    echo -e "  ${DIM}No active agent sessions.${NC}"
+    echo ""
+    pause
+    view_end
+    return
+  fi
+  if [ "${#P_IDX[@]}" -eq 1 ]; then
+    targets=("${P_IDX[0]}")
+  else
+    list_agents
+    echo -e "  ${CYAN}[a]${NC}  ${BOLD}all agents${NC}"
+    echo ""
+    echo -ne "  Send to (number, ${CYAN}a${NC}, or ${DIM}q${NC} to cancel): "
+    read -r -n 1 pick
+    echo ""
+    if [ "$pick" = "a" ]; then
+      targets=("${P_IDX[@]}")
+    elif i=$(resolve_agent "$pick"); then
+      targets=("$i")
+    fi
+  fi
+  if [ "${#targets[@]}" -gt 0 ]; then
+    echo ""
+    echo -e "${DIM}  Type the prompt and press Enter. Leave it empty to cancel.${NC}"
+    read -r -e -p "  ❯ " text
+    if [ -n "$text" ]; then
+      for i in "${targets[@]}"; do
+        send_prompt "$i" "$text" && sent=$((sent + 1))
+      done
+      flash "Prompt sent to $sent agent(s)"
+    fi
+  fi
+  view_end
+}
+
+view_approve() {
+  local i pick="" idx="" pos=0 count=0 answer=""
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    if [ "${A_STATE[$i]}" = "waiting" ]; then
+      count=$((count + 1))
+      idx="${P_IDX[$i]}"
+      pos=$((i + 1))
+    fi
+  done
+  if [ "$count" -eq 0 ]; then
+    flash "No agent is waiting on you"
+    return
+  fi
+  view_begin
+  echo -e "${BOLD}Answer a waiting agent${NC}"
+  echo ""
+  if [ "$count" -gt 1 ]; then
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+      [ "${A_STATE[$i]}" = "waiting" ] || continue
+      echo -e "  ${CYAN}[$((i + 1))]${NC}  ${BOLD}$(agent_name "${P_IDX[$i]}" "$((i + 1))")${NC}  ${DIM}${A_ACT[$i]}${NC}"
+    done
+    echo ""
+    echo -ne "  Agent number (or ${DIM}q${NC} to cancel): "
+    read -r -n 1 pick
+    echo ""
+    idx=""
+    if [[ "$pick" =~ ^[1-9]$ ]] && [ "$pick" -le "${#P_IDX[@]}" ] \
+      && [ "${A_STATE[$((pick - 1))]}" = "waiting" ]; then
+      idx="${P_IDX[$((pick - 1))]}"
+      pos="$pick"
+    fi
+  fi
+  if [ -n "$idx" ]; then
+    # Show what is being approved: the bottom of the agent's own screen.
+    echo -e "  ${CYAN}[$pos]${NC}  ${BOLD}$(agent_name "$idx" "$pos")${NC} is asking:"
+    echo "$RULE"
+    tmux capture-pane -p -t "$SESSION:0.$idx" 2>/dev/null | fleet_pane_tail 20
+    echo "$RULE"
+    echo -ne "  ${GREEN}y${NC} accept the highlighted choice   ${RED}n${NC} reject (Esc)   any other key cancels: "
+    read -r -n 1 answer
+    case "$answer" in
+      y | Y)
+        tmux send-keys -t "$SESSION:0.$idx" Enter
+        flash "${GREEN}Accepted${NC} for $(agent_name "$idx" "$pos")"
+        ;;
+      n | N)
+        tmux send-keys -t "$SESSION:0.$idx" Escape
+        flash "${YELLOW}Rejected${NC} for $(agent_name "$idx" "$pos")"
+        ;;
+    esac
+  fi
   view_end
 }
 
@@ -857,6 +968,12 @@ while true; do
         echo "on" > "$PREF_FILE"
         flash "${GREEN}Mouse ON${NC} — click panes to switch"
       fi
+      ;;
+    p)
+      view_prompt
+      ;;
+    y)
+      view_approve
       ;;
     n)
       if [ "$(cat "$NOTIFY_FILE" 2>/dev/null)" = "on" ]; then
