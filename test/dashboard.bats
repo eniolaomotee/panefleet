@@ -39,7 +39,21 @@ start_fleet() {
     "printf '⏺ Reading files\n\n✳ Pondering… (12s · esc to interrupt)\n'; sleep 60"
   tmux split-window -t "$SESSION:0" -c "$REPO" \
     "printf ' Do you want to proceed?\n ❯ 1. Yes\n Esc to cancel\n'; sleep 60"
-  sleep 1
+  wait_for_pane "$SESSION:0.1" "esc to interrupt"
+  wait_for_pane "$SESSION:0.2" "Esc to cancel"
+}
+
+# Wait until a pane shows some text. A fixed sleep is not enough on a slow
+# machine: the pane's command may not have printed yet.
+wait_for_pane() {
+  local target="$1" text="$2"
+  for _ in $(seq 1 100); do
+    tmux capture-pane -p -t "$target" 2>/dev/null | grep -qF "$text" && return 0
+    sleep 0.1
+  done
+  echo "pane $target never showed: $text"
+  tmux capture-pane -p -t "$target"
+  return 1
 }
 
 @test "pane state: a running turn is working" {
@@ -147,6 +161,7 @@ start_fleet() {
   echo "api-agent" > "$XDG_STATE_HOME/panefleet/$SESSION/names/1"
 
   run "$BIN/fleet-monitor" "$SESSION" --once
+  echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"2 agents · 1 working · 1 need you"* ]]
   [[ "$output" == *"[1] ● working"*"api-agent"* ]]
