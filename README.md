@@ -2,17 +2,18 @@
 
 [![CI](https://github.com/eniolaomotee/panefleet/actions/workflows/ci.yml/badge.svg)](https://github.com/eniolaomotee/panefleet/actions/workflows/ci.yml)
 
-A tmux control center for running several Claude Code agents side by side. One pane is a monitor, the rest are agents, and the monitor shows which files each agent has changed and flags any file touched by more than one of them.
+A tmux control center for running several Claude Code agents side by side. One pane is a live monitor, the rest are agents. The monitor shows what each agent is doing right now, the changed files and commit graph of the repo they work in, and flags any file touched by more than one of them.
 
 > Status: early. The scripts were imported unchanged from private daily use and are being cleaned up in the open. Read [Known limits](#known-limits) before running it on a shared machine.
 
 ## What it does
 
+- **Live dashboard.** The monitor redraws every two seconds. Each agent shows as working, waiting on you, or idle (and for how long), with its current task and its latest line of output. Below that, each repo shows its branch, changed files and commit graph.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
 - **Launcher.** `fleet` asks how many agents you want and what they should work on, then builds a tmux session with the monitor on the left and agents stacked on the right.
 - **Phase mode.** Pick a markdown plan, select its `### Phase` sections, and each agent starts with that phase as its prompt.
 - **Zoom and return.** Press `1` to `9` to zoom into an agent, `F2` to come back to the monitor.
-- **Per-agent logs.** Pane output is logged so you can page through an agent's history with `l`.
+- **Per-agent logs.** Press `l` to page through what an agent was asked, what it answered and each tool call it made, read from Claude Code's own transcript. Without `jq`, or for a pane that is not running Claude, it falls back to the raw pane log.
 - **Edit verification hook.** `fleet-verify` is a Claude Code `PostToolUse` hook that syntax-checks edited Python and JavaScript files and reports type and lint errors.
 
 ## How this compares to Claude Code's built-in features
@@ -25,7 +26,7 @@ TODO: an honest comparison with subagents, background agents and worktrees in Cl
 - bash, git and tmux 3.0 or newer
 - [fzf](https://github.com/junegunn/fzf) and [bat](https://github.com/sharkdp/bat)
 - [Claude Code](https://claude.com/claude-code) available as `claude`
-- `jq` for the verify hook
+- `jq` for the verify hook and the readable agent logs
 
 ## Setup
 
@@ -76,10 +77,23 @@ Inside the monitor:
 | `1` to `9` | Zoom into an agent |
 | `F2` | Return to the monitor from any agent |
 | `f` | Focus an agent without zooming |
+| `g` | Full git graph of a repo |
+| `d` | Diff of an agent's work tree against `HEAD` |
 | `s` | File status and conflicts |
 | `l` | View an agent's log |
 | `m` | Toggle mouse mode |
-| `r` | Refresh |
+| `r` | Refresh now |
+| `?` | Help |
+
+The dashboard reads each agent's state from what is on its screen:
+
+| Shown as | Meaning |
+| --- | --- |
+| `● working` | The agent is running a turn |
+| `◆ needs you` | It is waiting on a question or a permission prompt |
+| `○ idle 5m` | Nothing on its screen has changed for that long |
+
+Set `FLEET_REFRESH` to a whole number of seconds to change the redraw interval. While you are zoomed into an agent the monitor is off screen and does no work. `fleet-monitor <session> --once` prints a single frame and exits, which is handy in scripts.
 
 To stop everything: `tmux kill-session -t <session-name>`. The session name is shown at the top of the monitor.
 
@@ -143,6 +157,8 @@ State is removed when the session ends. Anything left behind by a crash is clear
 ## Known limits
 
 - **tmux key bindings are server-wide.** The monitor binds `F2`, the mouse wheel and drag-to-copy in the root table, which affects your other tmux sessions until the server restarts.
+- **Agent state is a screen reading.** Working, waiting and idle are detected from text Claude Code prints. A change to its interface can make an agent show as idle until the patterns in `lib/dashboard.sh` are updated. Other programs in a pane always show as idle.
+- **Readable logs depend on Claude Code's files.** The log view finds an agent's transcript through `~/.claude/sessions` and `~/.claude/projects`, which are not a documented interface. If their layout changes, the view falls back to the raw pane log.
 - **No config file.** The launcher takes flags, but there is no way yet to save defaults.
 - **The key bindings stay registered until the tmux server restarts.** They only act inside fleet sessions (see [Key bindings and your other tmux sessions](#key-bindings-and-your-other-tmux-sessions)), but `tmux list-keys` will still show the wrappers after a fleet ends.
 - **The launcher is interactive only.** There are no flags or config file yet.
