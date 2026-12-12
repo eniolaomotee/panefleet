@@ -532,7 +532,8 @@ view_file_status() {
     return
   fi
 
-  local ALL_FILES="" i
+  # One line per changed file: <work tree> TAB <agent> TAB <file>.
+  local ALL_FILES="" i j TOP SHARED
 
   for ((i = 0; i < ${#P_IDX[@]}; i++)); do
     local AGENT_NUM=$((i + 1))
@@ -540,28 +541,42 @@ view_file_status() {
 
     echo -e "  ${CYAN}[$AGENT_NUM]${NC}  ${BOLD}$(agent_name "${P_IDX[$i]}" "$AGENT_NUM")${NC}"
 
-    if [ -n "$WORK_DIR" ] && git -C "$WORK_DIR" rev-parse --git-dir &>/dev/null; then
+    if [ -n "$WORK_DIR" ] && TOP=$(git -C "$WORK_DIR" rev-parse --show-toplevel 2>/dev/null); then
+      # Agents in the same work tree see the same files. List them once.
+      SHARED=""
+      for ((j = 0; j < i; j++)); do
+        if [ "$(git -C "${P_PATH[$j]}" rev-parse --show-toplevel 2>/dev/null)" = "$TOP" ]; then
+          SHARED=$((j + 1))
+          break
+        fi
+      done
+      if [ -n "$SHARED" ]; then
+        echo -e "       ${DIM}shares a work tree with [$SHARED]${NC}"
+        echo ""
+        continue
+      fi
+
       local CHANGED
-      CHANGED=$(git -C "$WORK_DIR" diff --name-only 2>/dev/null; git -C "$WORK_DIR" diff --name-only --cached 2>/dev/null)
+      CHANGED=$(git -C "$TOP" diff --name-only 2>/dev/null; git -C "$TOP" diff --name-only --cached 2>/dev/null)
       CHANGED=$(echo "$CHANGED" | sort -u | grep -v '^$')
 
       if [ -n "$CHANGED" ]; then
         while IFS= read -r F; do
           local STAT
-          STAT=$(git -C "$WORK_DIR" diff --stat -- "$F" 2>/dev/null | tail -1)
+          STAT=$(git -C "$TOP" diff --stat -- "$F" 2>/dev/null | tail -1)
           echo -e "       ${GREEN}M${NC}  $F  ${DIM}$STAT${NC}"
-          ALL_FILES="${ALL_FILES}${AGENT_NUM}:${F}\n"
+          ALL_FILES="${ALL_FILES}${TOP}"$'\t'"${AGENT_NUM}"$'\t'"${F}"$'\n'
         done <<< "$CHANGED"
       else
         echo -e "       ${DIM}no changes${NC}"
       fi
 
       local UNTRACKED
-      UNTRACKED=$(git -C "$WORK_DIR" ls-files --others --exclude-standard 2>/dev/null | head -10)
+      UNTRACKED=$(git -C "$TOP" ls-files --others --exclude-standard 2>/dev/null | head -10)
       if [ -n "$UNTRACKED" ]; then
         while IFS= read -r F; do
           echo -e "       ${YELLOW}+${NC}  $F  ${DIM}(new)${NC}"
-          ALL_FILES="${ALL_FILES}${AGENT_NUM}:${F}\n"
+          ALL_FILES="${ALL_FILES}${TOP}"$'\t'"${AGENT_NUM}"$'\t'"${F}"$'\n'
         done <<< "$UNTRACKED"
       fi
     else
@@ -571,16 +586,18 @@ view_file_status() {
     echo ""
   done
 
-  # Check for conflicts — files modified by multiple agents
+  # A conflict is the same file changed in more than one work tree: those
+  # edits will collide when the branches are merged.
   local CONFLICTS
-  CONFLICTS=$(echo -e "$ALL_FILES" | sed 's/^[0-9]*://' | sort | uniq -d)
+  CONFLICTS=$(printf '%s' "$ALL_FILES" | awk -F'\t' '
+    NF == 3 { n[$3]++; who[$3] = who[$3] (who[$3] == "" ? "" : ",") $2 }
+    END { for (f in n) if (n[f] > 1) print f "\t" who[f] }' | sort)
 
   if [ -n "$CONFLICTS" ]; then
-    echo -e "  ${RED}${BOLD}⚠ CONFLICTS — files modified by multiple agents:${NC}"
-    while IFS= read -r CF; do
+    echo -e "  ${RED}${BOLD}⚠ CONFLICTS — files changed in more than one work tree:${NC}"
+    local CF WHO
+    while IFS=$'\t' read -r CF WHO; do
       [ -z "$CF" ] && continue
-      local WHO
-      WHO=$(echo -e "$ALL_FILES" | grep ":${CF}$" | sed 's/:.*//' | tr '\n' ',' | sed 's/,$//')
       echo -e "    ${RED}$CF${NC}  ${DIM}(agents: $WHO)${NC}"
     done <<< "$CONFLICTS"
     echo ""
