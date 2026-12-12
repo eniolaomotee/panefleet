@@ -4,7 +4,7 @@
 # ==============================
 # Redraws every few seconds with what each agent is doing and the state of
 # the repos they work in. Keys open detail views (graph, diff, files, logs),
-# and send prompts and approvals to agents.
+# send prompts and approvals to agents, and manage a task queue.
 #
 # Usage: fleet-monitor <tmux-session-name> [--once]
 #   --once   print one frame and exit, without touching key bindings
@@ -14,6 +14,8 @@
 #   FLEET_NOTIFY      0 starts with desktop alerts off
 #   FLEET_NOTIFY_CMD  program run for each alert instead of a desktop
 #                     notification, with the title and body as arguments
+#   FLEET_TASKS       task queue file (default: panefleet.tasks in the repo's
+#                     git directory, so it is shared by fleets on that repo)
 
 SESSION="$1"
 ONCE=0
@@ -36,6 +38,8 @@ fi
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/claude.sh"
 # shellcheck source=../lib/notify.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/notify.sh"
+# shellcheck source=../lib/queue.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/queue.sh"
 
 STATE_DIR=$(fleet_state_init "$SESSION") || exit 1
 
@@ -45,6 +49,8 @@ REFRESH="${FLEET_REFRESH:-2}"
 GIT_MAX_AGE=6
 # Token counts are re-read from the transcript at most this often.
 USAGE_MAX_AGE=20
+# An agent must have been quiet this long before the queue hands it a task.
+QUEUE_IDLE_SECS=10
 
 NOTIFY_FILE="$STATE_DIR/notify-pref"
 if [ ! -f "$NOTIFY_FILE" ]; then
@@ -54,6 +60,8 @@ if [ ! -f "$NOTIFY_FILE" ]; then
     echo on > "$NOTIFY_FILE"
   fi
 fi
+QUEUE_AUTO_FILE="$STATE_DIR/queue-auto"
+QUEUE_FILE="${FLEET_TASKS:-}"
 
 # Colours and line-clearing only when drawing to a terminal.
 if [ -t 1 ]; then
@@ -147,6 +155,19 @@ REPO_FILES=()
 REPO_GRAPH=()
 GIT_AT=0
 
+# The queue file lives in the repo's git directory unless FLEET_TASKS says
+# otherwise, so tasks outlive a single fleet. Falls back to the state dir.
+resolve_queue_file() {
+  local top common
+  [ -z "$QUEUE_FILE" ] || return 0
+  QUEUE_FILE="$STATE_DIR/tasks"
+  [ "${#P_PATH[@]}" -gt 0 ] && [ -d "${P_PATH[0]}" ] || return 0
+  top=$(git -C "${P_PATH[0]}" rev-parse --show-toplevel 2>/dev/null) || return 0
+  common=$(cd "$top" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 0
+  [ -d "$common" ] && QUEUE_FILE="$common/panefleet.tasks"
+  return 0
+}
+
 refresh_git() {
   local i j path top known
   REPO_TOP=()
@@ -194,6 +215,7 @@ U_AT=()
 U_MT=()
 U_CTX=()
 U_OUT=()
+Q_SENT=()
 
 # Cut a plain string to N columns. Result in CLIP (no subshell).
 clip() {
@@ -382,6 +404,29 @@ build_agent_rows() {
   done
 }
 
+# Hand the top task to one agent that has gone quiet. Only when the user has
+# switched auto mode on, and never to the pane the user is in.
+dispatch_queue() {
+  local i idx task
+  [ "$ONCE" = 0 ] || return 0
+  [ "$(cat "$QUEUE_AUTO_FILE" 2>/dev/null)" = "on" ] || return 0
+  [ "$(fleet_queue_count "$QUEUE_FILE")" -gt 0 ] || return 0
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    idx="${P_IDX[$i]}"
+    [ "${A_STATE[$i]}" = "idle" ] || continue
+    [ "${P_ACTIVE[$i]}" != "1" ] || continue
+    [ -n "${A_IDLE[$i]}" ] && [ "${A_IDLE[$i]}" -ge "$QUEUE_IDLE_SECS" ] || continue
+    [ $((NOW - ${Q_SENT[$idx]:-0})) -ge 30 ] || continue
+    task=$(fleet_queue_pop "$QUEUE_FILE") || return 0
+    Q_SENT[idx]="$NOW"
+    PREV_STATE[idx]=""
+    if send_prompt "$idx" "$task"; then
+      flash "Task sent to $(agent_name "$idx" "$((i + 1))")"
+    fi
+    return 0
+  done
+}
+
 put_repo() {
   local r="$1" budget="$2"
   local top="${REPO_TOP[$r]}" files="${REPO_FILES[$r]}" graph="${REPO_GRAPH[$r]}"
@@ -440,7 +485,7 @@ flash() {
 }
 
 draw() {
-  local title summary r n foot=3 remaining share row=""
+  local title summary r n foot=3 remaining share row="" queued
 
   FRAME=""
   ROWS=0
@@ -455,6 +500,11 @@ draw() {
   [ "$N_WORKING" -gt 0 ] && summary="$summary · ${GREEN}$N_WORKING working${NC}"
   [ "$N_WAITING" -gt 0 ] && summary="$summary · ${YELLOW}$N_WAITING need you${NC}"
   [ "$OUT_TOTAL" -gt 0 ] && summary="$summary · ${DIM}out $(fleet_tokens "$OUT_TOTAL")${NC}"
+  queued=$(fleet_queue_count "$QUEUE_FILE")
+  if [ "${queued:-0}" -gt 0 ]; then
+    summary="$summary · ${CYAN}$queued queued${NC}"
+    [ "$(cat "$QUEUE_AUTO_FILE" 2>/dev/null)" = "on" ] && summary="$summary ${DIM}(auto)${NC}"
+  fi
   [ "$(cat "$NOTIFY_FILE" 2>/dev/null)" = "on" ] || summary="$summary · ${DIM}alerts off${NC}"
 
   title="${BOLD}Fleet Control Center${NC}"
@@ -500,7 +550,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · p prompt · y approve · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -514,9 +564,11 @@ draw() {
 tick() {
   NOW=$(date +%s)
   read_panes || return 1
-  # Agents are read even when the monitor is off screen: alerts matter most
-  # when nobody is looking. Only the drawing is skipped.
+  resolve_queue_file
+  # Agents are read even when the monitor is off screen: alerts and the task
+  # queue matter most when nobody is looking. Only the drawing is skipped.
   collect_agents
+  dispatch_queue
   [ "$HIDDEN" = 1 ] && [ "$ONCE" = 0 ] && return 0
   if [ $((NOW - GIT_AT)) -ge "$GIT_MAX_AGE" ]; then
     refresh_git
@@ -574,6 +626,7 @@ view_help() {
   echo ""
   echo -e "  ${CYAN}p${NC}    send a prompt to one agent or to all of them"
   echo -e "  ${CYAN}y${NC}    answer an agent that is waiting on a permission prompt"
+  echo -e "  ${CYAN}t${NC}    task queue: add tasks, hand them out, or let idle agents take them"
   echo ""
   echo -e "  ${CYAN}g${NC}    full git graph of a repo"
   echo -e "  ${CYAN}d${NC}    diff of an agent's work tree against HEAD"
@@ -690,6 +743,61 @@ view_approve() {
         ;;
     esac
   fi
+  view_end
+}
+
+view_tasks() {
+  local key="" text="" n="" idx="" task="" auto
+  while true; do
+    view_begin
+    auto=$(cat "$QUEUE_AUTO_FILE" 2>/dev/null)
+    [ "$auto" = "on" ] || auto="off"
+    echo -e "${BOLD}Task queue${NC}  ${DIM}$QUEUE_FILE${NC}"
+    echo ""
+    if [ "$(fleet_queue_count "$QUEUE_FILE")" -eq 0 ]; then
+      echo -e "  ${DIM}No tasks queued.${NC}"
+    else
+      while IFS=$'\t' read -r n text; do
+        echo -e "  ${CYAN}$n.${NC} $text"
+      done <<< "$(fleet_queue_list "$QUEUE_FILE")"
+    fi
+    echo ""
+    echo -e "  Auto hand-out to idle agents: ${BOLD}$auto${NC}"
+    echo ""
+    echo -e "  ${CYAN}a${NC} add   ${CYAN}s${NC} send the top task to an agent   ${CYAN}x${NC} delete a task   ${CYAN}A${NC} toggle auto   ${DIM}any other key returns${NC}"
+    read -r -s -n 1 key
+    case "$key" in
+      a)
+        echo ""
+        read -r -e -p "  New task ❯ " text
+        [ -n "$text" ] && fleet_queue_add "$QUEUE_FILE" "$text"
+        ;;
+      s)
+        echo ""
+        idx=$(pick_agent)
+        if [ -n "$idx" ] && task=$(fleet_queue_pop "$QUEUE_FILE"); then
+          send_prompt "$idx" "$task"
+          Q_SENT[idx]="$NOW"
+        fi
+        ;;
+      x)
+        echo ""
+        echo -ne "  Delete task number: "
+        read -r n
+        fleet_queue_take "$QUEUE_FILE" "$n" >/dev/null
+        ;;
+      A)
+        if [ "$auto" = "on" ]; then
+          echo off > "$QUEUE_AUTO_FILE"
+        else
+          echo on > "$QUEUE_AUTO_FILE"
+        fi
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
   view_end
 }
 
@@ -974,6 +1082,9 @@ while true; do
       ;;
     y)
       view_approve
+      ;;
+    t)
+      view_tasks
       ;;
     n)
       if [ "$(cat "$NOTIFY_FILE" 2>/dev/null)" = "on" ]; then
