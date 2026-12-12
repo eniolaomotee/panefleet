@@ -154,16 +154,19 @@ CASES
   done
 
   # The monitor came up in pane 0: it is what writes the mouse preference,
-  # and its menu is on screen. (The pane is narrow here, so the banner
-  # itself scrolls off.)
+  # and its dashboard is on screen with the key hints on the last row.
   for _ in $(seq 1 50); do
     [ -f "$BASE/$SESSION/mouse-pref" ] && break
     sleep 0.1
   done
   [ -f "$BASE/$SESSION/mouse-pref" ]
-  sleep 0.3
-  tmux capture-pane -p -t "$SESSION:0.0" > "$WORK/monitor.txt"
-  grep -q 'F2 = return here' "$WORK/monitor.txt"
+  for _ in $(seq 1 30); do
+    tmux capture-pane -p -t "$SESSION:0.0" > "$WORK/monitor.txt"
+    grep -q '1-9 zoom' "$WORK/monitor.txt" && break
+    sleep 0.1
+  done
+  grep -q 'Fleet Control Center' "$WORK/monitor.txt"
+  grep -q '1-9 zoom' "$WORK/monitor.txt"
 }
 
 @test "--repo and --name set the working directory and the fleet name" {

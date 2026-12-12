@@ -1,12 +1,23 @@
 #!/bin/bash
 # ==============================
-# Fleet Monitor v7 - Static Control Center
+# Fleet Monitor v8 - Live Control Center
 # ==============================
+# Redraws every few seconds with what each agent is doing and the state of
+# the repos they work in. Keys open detail views (graph, diff, files, logs).
+#
+# Usage: fleet-monitor <tmux-session-name> [--once]
+#   --once   print one frame and exit, without touching key bindings
+#
+# FLEET_REFRESH sets the redraw interval in whole seconds (default 2).
 
 SESSION="$1"
+ONCE=0
+if [ "$2" = "--once" ]; then
+  ONCE=1
+fi
 
 if [ -z "$SESSION" ]; then
-  echo "Usage: fleet-monitor <tmux-session-name>"
+  echo "Usage: fleet-monitor <tmux-session-name> [--once]"
   exit 1
 fi
 
@@ -14,103 +25,522 @@ fi
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/state.sh"
 # shellcheck source=../lib/bindings.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/bindings.sh"
+# shellcheck source=../lib/dashboard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/dashboard.sh"
 
 STATE_DIR=$(fleet_state_init "$SESSION") || exit 1
 
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-DIM='\033[2m'
-NC='\033[0m'
+REFRESH="${FLEET_REFRESH:-2}"
+[[ "$REFRESH" =~ ^[1-9][0-9]*$ ]] || REFRESH=2
+# Git is slower than reading panes, so repo data is refreshed less often.
+GIT_MAX_AGE=6
 
-get_agent_panes() {
-  tmux list-panes -t "$SESSION:0" -F "#{pane_index}:#{pane_title}" 2>/dev/null | grep -v "^0:"
-}
+# Colours and line-clearing only when drawing to a terminal.
+if [ -t 1 ]; then
+  CYAN=$'\033[0;36m'
+  YELLOW=$'\033[1;33m'
+  GREEN=$'\033[0;32m'
+  RED=$'\033[0;31m'
+  BOLD=$'\033[1m'
+  DIM=$'\033[2m'
+  NC=$'\033[0m'
+  EOL=$'\033[K'
+else
+  CYAN="" YELLOW="" GREEN="" RED="" BOLD="" DIM="" NC="" EOL=""
+fi
 
-resolve_agent() {
-  local NUM="$1"
-  local AGENT_NUM=0
-  while IFS= read -r PANE_LINE; do
-    AGENT_NUM=$((AGENT_NUM + 1))
-    if [ "$AGENT_NUM" -eq "$NUM" ]; then
-      echo "$PANE_LINE"
-      return
+RULE="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+HOST=$(hostname 2>/dev/null)
+FLEET_NAME=$(cat "$STATE_DIR/name" 2>/dev/null)
+NOW=0
+
+# ── Pane snapshot ──
+# Pane 0 is the monitor; every other pane in window 0 is an agent.
+P_IDX=()
+P_ID=()
+P_PATH=()
+P_TITLE=()
+MON_W=80
+MON_H=24
+HIDDEN=0
+
+read_panes() {
+  local idx id active zoomed w h path title seen=0 n
+  P_IDX=()
+  P_ID=()
+  P_PATH=()
+  P_TITLE=()
+  # Fields are split on "|". The path comes last so it may contain one. Titles
+  # are free text too, so they are read in a second pass. A control character
+  # would be a safer separator, but tmux 3.4 prints those escaped.
+  while IFS='|' read -r idx id active zoomed w h path; do
+    [ -n "$idx" ] || continue
+    seen=1
+    if [ "$idx" = "0" ]; then
+      MON_W="$w"
+      MON_H="$h"
+      # Zoomed into an agent: the monitor is not on screen.
+      HIDDEN=0
+      if [ "$zoomed" = "1" ] && [ "$active" != "1" ]; then
+        HIDDEN=1
+      fi
+      continue
     fi
-  done <<< "$(get_agent_panes)"
+    P_IDX+=("$idx")
+    P_ID+=("$id")
+    P_PATH+=("$path")
+    P_TITLE+=("")
+  done < <(tmux list-panes -t "$SESSION:0" -F \
+    "#{pane_index}|#{pane_id}|#{pane_active}|#{window_zoomed_flag}|#{pane_width}|#{pane_height}|#{pane_current_path}" 2>/dev/null)
+  while IFS='|' read -r idx title; do
+    for ((n = 0; n < ${#P_IDX[@]}; n++)); do
+      if [ "${P_IDX[$n]}" = "$idx" ]; then
+        P_TITLE[n]="$title"
+      fi
+    done
+  done < <(tmux list-panes -t "$SESSION:0" -F "#{pane_index}|#{pane_title}" 2>/dev/null)
+  [ "$seen" = 1 ]
 }
 
-show_menu() {
-  clear
+# Agent numbers on screen are 1-based positions in the pane list.
+resolve_agent() {
+  local num="$1"
+  [[ "$num" =~ ^[1-9]$ ]] || return 1
+  [ "$num" -le "${#P_IDX[@]}" ] || return 1
+  echo "${P_IDX[$((num - 1))]}"
+}
 
-  echo -e "${BOLD}Fleet Control Center${NC}  ─  Session: ${CYAN}$SESSION${NC}"
-  echo ""
-  echo -e "  ${CYAN}1-9${NC} zoom into agent    ${CYAN}f${NC} focus agent (no zoom)    ${CYAN}s${NC} file status    ${CYAN}l${NC} view logs    ${CYAN}r${NC} refresh"
-  echo -e "${DIM}  To quit fleet entirely: tmux kill-session -t $SESSION${NC}"
-  echo -e "  ${CYAN}m${NC} toggle mouse for control panel (off=select text, on=click panes)"
-  echo -e "${DIM}  Inside an agent: scroll-wheel scrolls history, drag selects + auto-copies${NC}"
-  echo ""
-  echo -e "${DIM}  F2 = return here from any agent (works inside Claude)${NC}"
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo ""
+agent_name() {
+  local idx="$1" pos="$2" name=""
+  name=$(cat "$STATE_DIR/names/$idx" 2>/dev/null)
+  echo "${name:-Agent-$pos}"
+}
 
-  local PANES
-  PANES=$(get_agent_panes)
+# ── Repo snapshot ──
+# Agents often share one work tree, so git data is kept per repo, not per agent.
+REPO_TOP=()
+REPO_SUM=()
+REPO_FILES=()
+REPO_GRAPH=()
+GIT_AT=0
 
-  if [ -z "$PANES" ]; then
-    echo -e "  ${DIM}No active agent sessions.${NC}"
+refresh_git() {
+  local i j path top known
+  REPO_TOP=()
+  REPO_SUM=()
+  REPO_FILES=()
+  REPO_GRAPH=()
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    path="${P_PATH[$i]}"
+    [ -d "$path" ] || continue
+    top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null) || continue
+    known=0
+    for ((j = 0; j < ${#REPO_TOP[@]}; j++)); do
+      if [ "${REPO_TOP[$j]}" = "$top" ]; then
+        known=1
+        break
+      fi
+    done
+    [ "$known" = 1 ] && continue
+    REPO_TOP+=("$top")
+    REPO_SUM+=("$(fleet_git_summary "$top")")
+    REPO_FILES+=("$(git -C "$top" status --short 2>/dev/null)")
+    REPO_GRAPH+=("$(fleet_git_graph "$top" 60)")
+  done
+  GIT_AT="$NOW"
+}
+
+# ── Frame building ──
+FRAME=""
+ROWS=0
+MAX_ROWS=23
+CLIP=""
+AGENT_ROWS=()
+N_WORKING=0
+N_WAITING=0
+
+# Cut a plain string to N columns. Result in CLIP (no subshell).
+clip() {
+  local n="$2"
+  CLIP="$1"
+  if [ "$n" -lt 1 ]; then
+    CLIP=""
+  elif [ "${#CLIP}" -gt "$n" ]; then
+    CLIP="${CLIP:0:$((n - 1))}…"
+  fi
+}
+
+put() {
+  if [ "$ROWS" -lt "$MAX_ROWS" ]; then
+    FRAME+="$1$EOL"$'\n'
+    ROWS=$((ROWS + 1))
+  fi
+}
+
+put_graph_line() {
+  local line="$1" pre hash rest deco
+  clip "$line" "$((MON_W - 2))"
+  line="$CLIP"
+  if [[ "$line" =~ ^([^0-9a-f]*)([0-9a-f]{7,})(.*)$ ]]; then
+    pre="${BASH_REMATCH[1]}"
+    hash="${BASH_REMATCH[2]}"
+    rest="${BASH_REMATCH[3]}"
+    if [[ "$rest" =~ ^\ (\([^\)]*\))(.*)$ ]]; then
+      deco="${BASH_REMATCH[1]}"
+      rest=" ${CYAN}${deco}${NC}${BASH_REMATCH[2]}"
+    fi
+    put "  ${DIM}${pre}${NC}${YELLOW}${hash}${NC}${rest}"
   else
-    local AGENT_NUM=0
-    while IFS= read -r PANE_LINE; do
-      local NAME="${PANE_LINE#*:}"
-      AGENT_NUM=$((AGENT_NUM + 1))
-      echo -e "  ${CYAN}[$AGENT_NUM]${NC}  ${BOLD}$NAME${NC}"
-    done <<< "$PANES"
+    put "  ${DIM}${line}${NC}"
+  fi
+}
+
+# Read every agent's screen and fill AGENT_ROWS, N_WORKING and N_WAITING.
+collect_agents() {
+  local i idx pos name task text state activity age mtime label colour
+  local compact=0
+  AGENT_ROWS=()
+  N_WORKING=0
+  N_WAITING=0
+  # Three rows per agent when there is room, one when there is not.
+  if [ $((${#P_IDX[@]} * 3 + 10)) -gt "$MAX_ROWS" ]; then
+    compact=1
   fi
 
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    idx="${P_IDX[$i]}"
+    pos=$((i + 1))
+    name=$(agent_name "$idx" "$pos")
+    task=$(fleet_pane_task "${P_TITLE[$i]}" "$HOST")
+    # State comes from the bottom of the screen only, so an old prompt further
+    # up cannot be mistaken for a live one.
+    text=$(tmux capture-pane -p -t "$SESSION:0.$idx" 2>/dev/null | fleet_pane_tail 40)
+    state=$(fleet_pane_state "$(tail -n 15 <<< "$text")")
+    activity=$(fleet_pane_activity "$text" "$state")
+
+    case "$state" in
+      working)
+        N_WORKING=$((N_WORKING + 1))
+        colour="$GREEN"
+        label="● working"
+        ;;
+      waiting)
+        N_WAITING=$((N_WAITING + 1))
+        colour="$YELLOW"
+        label="◆ needs you"
+        ;;
+      *)
+        colour="$DIM"
+        label="○ idle"
+        mtime=$(fleet_mtime "$STATE_DIR/agent-$idx.log")
+        if [ -n "$mtime" ] && [ "$NOW" -ge "$mtime" ]; then
+          age=$(fleet_age $((NOW - mtime)))
+          label="○ idle $age"
+        fi
+        ;;
+    esac
+
+    clip "$name${task:+ · $task}" "$((MON_W - 22))"
+    AGENT_ROWS+=("  ${CYAN}[$pos]${NC} ${colour}$(printf '%-13s' "$label")${NC} ${BOLD}${CLIP}${NC}")
+    if [ "$compact" = 0 ]; then
+      clip "${activity:-—}" "$((MON_W - 8))"
+      AGENT_ROWS+=("      ${DIM}${CLIP}${NC}")
+      AGENT_ROWS+=("")
+    fi
+  done
+}
+
+put_repo() {
+  local r="$1" budget="$2"
+  local top="${REPO_TOP[$r]}" files="${REPO_FILES[$r]}" graph="${REPO_GRAPH[$r]}"
+  local branch staged modified untracked ahead behind bits="" line
+  local nfiles=0 fmax shown=0 grows
+
+  read -r branch staged modified untracked ahead behind <<< "${REPO_SUM[$r]}"
+  [ "${staged:-0}" -gt 0 ] && bits="$bits ${GREEN}${staged} staged${NC}"
+  [ "${modified:-0}" -gt 0 ] && bits="$bits ${YELLOW}${modified} modified${NC}"
+  [ "${untracked:-0}" -gt 0 ] && bits="$bits ${CYAN}${untracked} new${NC}"
+  [ -z "$bits" ] && bits=" ${DIM}clean${NC}"
+  [ "${ahead:-0}" -gt 0 ] && bits="$bits ${DIM}↑${ahead}${NC}"
+  [ "${behind:-0}" -gt 0 ] && bits="$bits ${DIM}↓${behind}${NC}"
+  put "${DIM}━━${NC} ${BOLD}${top##*/}${NC}  ${CYAN}${branch:-?}${NC} $bits"
+  budget=$((budget - 1))
+
+  if [ -n "$files" ]; then
+    nfiles=$(wc -l <<< "$files" | tr -d ' ')
+  fi
+  fmax=$((budget / 2))
+  [ "$fmax" -gt 10 ] && fmax=10
+  if [ "$nfiles" -gt 0 ] && [ "$fmax" -gt 0 ]; then
+    while IFS= read -r line; do
+      if [ "$nfiles" -gt "$fmax" ] && [ "$shown" -ge $((fmax - 1)) ]; then
+        put "     ${DIM}… and $((nfiles - shown)) more (press s)${NC}"
+        shown=$((shown + 1))
+        break
+      fi
+      clip "${line:3}" "$((MON_W - 8))"
+      case "${line:0:2}" in
+        "??") put "  ${CYAN}${line:0:2}${NC} ${CLIP}" ;;
+        *) put "  ${YELLOW}${line:0:2}${NC} ${CLIP}" ;;
+      esac
+      shown=$((shown + 1))
+    done <<< "$files"
+    put ""
+    shown=$((shown + 1))
+  fi
+
+  grows=$((budget - shown))
+  if [ "$grows" -ge 2 ] && [ -n "$graph" ]; then
+    while IFS= read -r line; do
+      [ "$grows" -gt 0 ] || break
+      put_graph_line "$line"
+      grows=$((grows - 1))
+    done <<< "$graph"
+  fi
+}
+
+MSG=""
+MSG_UNTIL=0
+
+flash() {
+  MSG="$1"
+  MSG_UNTIL=$((NOW + 3))
+}
+
+draw() {
+  local title summary r n foot=3 remaining share row=""
+
+  FRAME=""
+  ROWS=0
+  MAX_ROWS=$((MON_H - 1))
+  [ "$ONCE" = 1 ] && MAX_ROWS=200
+
+  collect_agents
+
+  n=${#P_IDX[@]}
+  summary="$n agent"
+  [ "$n" = 1 ] || summary="${summary}s"
+  [ "$N_WORKING" -gt 0 ] && summary="$summary · ${GREEN}$N_WORKING working${NC}"
+  [ "$N_WAITING" -gt 0 ] && summary="$summary · ${YELLOW}$N_WAITING need you${NC}"
+
+  title="${BOLD}Fleet Control Center${NC}"
+  [ -n "$FLEET_NAME" ] && title="$title  ${CYAN}${FLEET_NAME}${NC}"
+  put "$title  ${DIM}$SESSION · $(date +%H:%M:%S)${NC}"
+  put "  $summary"
+  put ""
+
+  if [ "$n" -eq 0 ]; then
+    put "  ${DIM}No active agent sessions.${NC}"
+    put ""
+  else
+    for row in "${AGENT_ROWS[@]}"; do
+      put "$row"
+    done
+    # Compact rows have no blank line after them.
+    [ -n "$row" ] && put ""
+  fi
+
+  if [ "${#REPO_TOP[@]}" -gt 0 ]; then
+    remaining=$((MAX_ROWS - ROWS - foot))
+    [ "$ONCE" = 1 ] && remaining=$((30 * ${#REPO_TOP[@]}))
+    share=$((remaining / ${#REPO_TOP[@]}))
+    if [ "$share" -ge 3 ]; then
+      for ((r = 0; r < ${#REPO_TOP[@]}; r++)); do
+        put_repo "$r" "$((share - 1))"
+        put ""
+      done
+    fi
+  elif [ "$n" -gt 0 ]; then
+    put "  ${DIM}Agents are not inside a git repo.${NC}"
+    put ""
+  fi
+
+  # Footer sits on the last rows of the pane.
+  if [ "$ONCE" = 0 ]; then
+    while [ "$ROWS" -lt $((MAX_ROWS - 2)) ]; do
+      put ""
+    done
+  fi
+  if [ "$NOW" -lt "$MSG_UNTIL" ]; then
+    put "  $MSG"
+  else
+    put ""
+  fi
+  clip "1-9 zoom · f focus · g graph · d diff · s files · l logs · m mouse · ? help" "$((MON_W - 2))"
+  put " ${DIM}${CLIP}${NC}"
+
+  if [ -t 1 ]; then
+    # No line wrap while drawing, home the cursor, clear what is left below.
+    printf '\033[?7l\033[H%s\033[J\033[?7h' "${FRAME%$'\n'}"
+  else
+    printf '%s' "$FRAME"
+  fi
+}
+
+tick() {
+  NOW=$(date +%s)
+  read_panes || return 1
+  [ "$HIDDEN" = 1 ] && [ "$ONCE" = 0 ] && return 0
+  if [ $((NOW - GIT_AT)) -ge "$GIT_MAX_AGE" ]; then
+    refresh_git
+  fi
+  draw
+}
+
+# ── Detail views ──
+# Each one takes over the pane until a key is pressed; the main loop redraws.
+
+view_begin() {
+  printf '\033[?25h'
+  clear
+}
+
+view_end() {
+  printf '\033[?25l'
+  clear
+  GIT_AT=0
+}
+
+pause() {
+  echo -e "${DIM}Press any key to return...${NC}"
+  read -r -s -n 1
+}
+
+list_agents() {
+  local i
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    echo -e "  ${CYAN}[$((i + 1))]${NC}  ${BOLD}$(agent_name "${P_IDX[$i]}" "$((i + 1))")${NC}"
+  done
+}
+
+# Ask for an agent number. Prints the pane index, or nothing if cancelled.
+pick_agent() {
+  local pick
+  if [ "${#P_IDX[@]}" -eq 1 ]; then
+    echo "${P_IDX[0]}"
+    return
+  fi
+  list_agents >&2
+  echo "" >&2
+  echo -ne "  Agent number (or ${DIM}q${NC} to cancel): " >&2
+  read -r -n 1 pick
+  echo "" >&2
+  resolve_agent "$pick"
+}
+
+view_help() {
+  view_begin
+  echo -e "${BOLD}Fleet Control Center${NC}  ─  Session: ${CYAN}$SESSION${NC}"
   echo ""
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo -e "  ${CYAN}1-9${NC}  zoom into an agent"
+  echo -e "  ${CYAN}F2${NC}   return here from any agent (works inside Claude)"
+  echo -e "  ${CYAN}f${NC}    focus an agent without zooming"
+  echo -e "  ${CYAN}g${NC}    full git graph of a repo"
+  echo -e "  ${CYAN}d${NC}    diff of an agent's work tree against HEAD"
+  echo -e "  ${CYAN}s${NC}    changed files per agent, with overlap warnings"
+  echo -e "  ${CYAN}l${NC}    page through an agent's log"
+  echo -e "  ${CYAN}m${NC}    toggle mouse (off = select text, on = click panes)"
+  echo -e "  ${CYAN}r${NC}    refresh now"
+  echo ""
+  echo -e "  ${GREEN}● working${NC}     the agent is running a turn"
+  echo -e "  ${YELLOW}◆ needs you${NC}   it is waiting on a question or a permission prompt"
+  echo -e "  ${DIM}○ idle 5m${NC}     nothing on its screen has changed for that long"
+  echo ""
+  echo -e "${DIM}  Inside an agent: scroll-wheel scrolls history, drag selects + auto-copies${NC}"
+  echo -e "${DIM}  The screen redraws every ${REFRESH}s. Set FLEET_REFRESH to change that.${NC}"
+  echo -e "${DIM}  To quit fleet entirely: tmux kill-session -t $SESSION${NC}"
+  echo ""
+  pause
+  view_end
+}
+
+view_graph() {
+  local r=0 pick i
+  view_begin
+  if [ "${#REPO_TOP[@]}" -eq 0 ]; then
+    echo -e "  ${DIM}Agents are not inside a git repo.${NC}"
+    echo ""
+    pause
+    view_end
+    return
+  fi
+  if [ "${#REPO_TOP[@]}" -gt 1 ]; then
+    echo -e "${BOLD}Git graph${NC}"
+    echo ""
+    for ((i = 0; i < ${#REPO_TOP[@]}; i++)); do
+      echo -e "  ${CYAN}[$((i + 1))]${NC}  ${REPO_TOP[$i]}"
+    done
+    echo ""
+    echo -ne "  Repo number (or ${DIM}q${NC} to cancel): "
+    read -r -n 1 pick
+    if ! [[ "$pick" =~ ^[1-9]$ ]] || [ "$pick" -gt "${#REPO_TOP[@]}" ]; then
+      view_end
+      return
+    fi
+    r=$((pick - 1))
+  fi
+  git -C "${REPO_TOP[$r]}" log --graph --all --date-order --color=always \
+    --format='%C(yellow)%h%C(auto)%d %s %C(dim)%an, %ar%C(reset)' | less -R
+  view_end
+}
+
+view_diff() {
+  local idx dir i
+  view_begin
+  echo -e "${BOLD}Diff against HEAD${NC}"
+  echo ""
+  idx=$(pick_agent)
+  if [ -z "$idx" ]; then
+    view_end
+    return
+  fi
+  dir=""
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    [ "${P_IDX[$i]}" = "$idx" ] && dir="${P_PATH[$i]}"
+  done
+  if ! git -C "$dir" rev-parse --git-dir &>/dev/null; then
+    echo -e "  ${DIM}not a git repo${NC}"
+    echo ""
+    pause
+  elif [ -z "$(git -C "$dir" status --short 2>/dev/null)" ]; then
+    echo -e "  ${DIM}no changes${NC}"
+    echo ""
+    pause
+  else
+    {
+      git -C "$dir" -c color.ui=always status --short
+      echo ""
+      git -C "$dir" diff HEAD --color=always --stat
+      echo ""
+      git -C "$dir" diff HEAD --color=always
+    } 2>/dev/null | less -R
+  fi
+  view_end
 }
 
 view_file_status() {
-  clear
+  view_begin
   echo -e "${BOLD}Agent File Status${NC}"
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "$RULE"
   echo ""
 
-  local PANES
-  PANES=$(get_agent_panes)
-
-  if [ -z "$PANES" ]; then
+  if [ "${#P_IDX[@]}" -eq 0 ]; then
     echo -e "  ${DIM}No active agent sessions.${NC}"
     echo ""
-    echo -e "${DIM}Press any key to return...${NC}"
-    read -r -n 1
-    show_menu
+    pause
+    view_end
     return
   fi
 
-  local ALL_FILES=""
-  local AGENT_NUM=0
+  local ALL_FILES="" i
 
-  while IFS= read -r PANE_LINE; do
-    local PANE_IDX="${PANE_LINE%%:*}"
-    local NAME_FILE="$STATE_DIR/names/${PANE_IDX}"
-    local NAME
-    if [ -f "$NAME_FILE" ]; then
-      NAME=$(cat "$NAME_FILE")
-    else
-      NAME="${PANE_LINE#*:}"
-    fi
-    AGENT_NUM=$((AGENT_NUM + 1))
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+    local AGENT_NUM=$((i + 1))
+    local WORK_DIR="${P_PATH[$i]}"
 
-    local WORK_DIR
-    WORK_DIR=$(tmux display-message -t "$SESSION:0.${PANE_IDX}" -p '#{pane_current_path}' 2>/dev/null)
+    echo -e "  ${CYAN}[$AGENT_NUM]${NC}  ${BOLD}$(agent_name "${P_IDX[$i]}" "$AGENT_NUM")${NC}"
 
-    echo -e "  ${CYAN}[$AGENT_NUM]${NC}  ${BOLD}$NAME${NC}"
-
-    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR/.git" ] || git -C "$WORK_DIR" rev-parse --git-dir &>/dev/null 2>&1; then
+    if [ -n "$WORK_DIR" ] && git -C "$WORK_DIR" rev-parse --git-dir &>/dev/null; then
       local CHANGED
       CHANGED=$(git -C "$WORK_DIR" diff --name-only 2>/dev/null; git -C "$WORK_DIR" diff --name-only --cached 2>/dev/null)
       CHANGED=$(echo "$CHANGED" | sort -u | grep -v '^$')
@@ -139,7 +569,7 @@ view_file_status() {
     fi
 
     echo ""
-  done <<< "$PANES"
+  done
 
   # Check for conflicts — files modified by multiple agents
   local CONFLICTS
@@ -156,64 +586,55 @@ view_file_status() {
     echo ""
   fi
 
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo -e "${DIM}Press any key to return...${NC}"
-  read -r -n 1
-  show_menu
+  echo "$RULE"
+  pause
+  view_end
 }
 
 view_agent_log() {
-  clear
+  local idx i pane_id="" LOG_FILE TRANSCRIPT
+  view_begin
   echo -e "${BOLD}View Agent Logs${NC}"
   echo ""
 
-  local PANES
-  PANES=$(get_agent_panes)
-
-  if [ -z "$PANES" ]; then
+  if [ "${#P_IDX[@]}" -eq 0 ]; then
     echo -e "  ${DIM}No active agent sessions.${NC}"
     echo ""
-    echo -e "${DIM}Press any key to return...${NC}"
-    read -r -n 1
-    show_menu
+    pause
+    view_end
     return
   fi
 
-  local AGENT_NUM=0
-  while IFS= read -r PANE_LINE; do
-    local NAME="${PANE_LINE#*:}"
-    AGENT_NUM=$((AGENT_NUM + 1))
-    echo -e "  ${CYAN}[$AGENT_NUM]${NC}  ${BOLD}$NAME${NC}"
-  done <<< "$PANES"
-
-  echo ""
-  echo -ne "  Agent number (or ${DIM}q${NC} to cancel): "
-  read -r -n 1 PICK
-  echo ""
-
-  if [ "$PICK" == "q" ] || [ -z "$PICK" ]; then
-    show_menu
-    return
-  fi
-
-  RESOLVED=$(resolve_agent "$PICK")
-  if [ -n "$RESOLVED" ]; then
-    PANE_IDX="${RESOLVED%%:*}"
-    LOG_FILE="$STATE_DIR/agent-${PANE_IDX}.log"
-
-    if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
+  idx=$(pick_agent)
+  if [ -n "$idx" ]; then
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+      [ "${P_IDX[$i]}" = "$idx" ] && pane_id="${P_ID[$i]}"
+    done
+    LOG_FILE="$STATE_DIR/agent-${idx}.log"
+    # Claude's own record of the conversation reads far better than the raw
+    # pane log, which is a stream of screen redraws. Use it when it exists.
+    if TRANSCRIPT=$(fleet_claude_transcript "$SESSION" "$pane_id"); then
+      fleet_render_transcript "$TRANSCRIPT" color | less -R +G
+    elif [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
       # Strip ANSI escape sequences and show in less with search
       sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b\[[0-9;]*m//g' "$LOG_FILE" | less -R +G
     else
       echo -e "  ${DIM}No log data yet for this agent.${NC}"
       echo ""
-      echo -e "${DIM}Press any key to return...${NC}"
-      read -r -n 1
+      pause
     fi
   fi
-
-  show_menu
+  view_end
 }
+
+# ── One frame and out ──
+if [ "$ONCE" = 1 ]; then
+  if ! tick; then
+    echo "fleet-monitor: no such session: $SESSION" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 # ── Mouse preference file: remembers what mouse state to restore at control panel ──
 PREF_FILE="$STATE_DIR/mouse-pref"
@@ -242,18 +663,23 @@ esac
 # Ignore SIGINT (Ctrl+C) and SIGQUIT — accidental hits used to kill the monitor
 # and leave agents orphaned. Use `tmux kill-session -t "$SESSION"` to truly quit.
 trap '' INT QUIT
+trap 'printf "\033[?25h"' EXIT
 
 # ── Main loop ──
-show_menu
+# Redraw, then wait for a key for up to REFRESH seconds. No key means redraw.
+printf '\033[?25l'
+clear
 
 while true; do
-  read -r -n 1 KEY 2>/dev/null
+  tick
+
+  KEY=""
+  IFS= read -r -s -n 1 -t "$REFRESH" KEY 2>/dev/null
 
   case "$KEY" in
     [1-9])
-      RESOLVED=$(resolve_agent "$KEY")
-      if [ -n "$RESOLVED" ]; then
-        PANE_IDX="${RESOLVED%%:*}"
+      PANE_IDX=$(resolve_agent "$KEY")
+      if [ -n "$PANE_IDX" ]; then
         # Remember current mouse state so F2 can restore it on return.
         CURRENT_MOUSE=$(tmux show-option -t "$SESSION" -v mouse 2>/dev/null)
         [ -n "$CURRENT_MOUSE" ] && echo "$CURRENT_MOUSE" > "$PREF_FILE"
@@ -266,13 +692,12 @@ while true; do
       fi
       ;;
     f)
-      echo ""
-      echo -ne "  Focus agent number: "
-      read -r -n 1 FKEY
-      echo ""
-      RESOLVED=$(resolve_agent "$FKEY")
-      if [ -n "$RESOLVED" ]; then
-        PANE_IDX="${RESOLVED%%:*}"
+      flash "Focus agent number: press 1-${#P_IDX[@]}"
+      draw
+      read -r -s -n 1 FKEY
+      MSG_UNTIL=0
+      PANE_IDX=$(resolve_agent "$FKEY")
+      if [ -n "$PANE_IDX" ]; then
         tmux select-pane -t "$SESSION:0.${PANE_IDX}"
       fi
       ;;
@@ -281,14 +706,18 @@ while true; do
       if [ "$MOUSE_STATE" = "on" ]; then
         tmux set-option -t "$SESSION" mouse off
         echo "off" > "$PREF_FILE"
-        echo -e "  ${YELLOW}Mouse OFF${NC} — select text normally, Cmd+C to copy"
+        flash "${YELLOW}Mouse OFF${NC} — select text normally, Cmd+C to copy"
       else
         tmux set-option -t "$SESSION" mouse on
         echo "on" > "$PREF_FILE"
-        echo -e "  ${GREEN}Mouse ON${NC} — click panes to switch"
+        flash "${GREEN}Mouse ON${NC} — click panes to switch"
       fi
-      sleep 1
-      show_menu
+      ;;
+    g)
+      view_graph
+      ;;
+    d)
+      view_diff
       ;;
     s)
       view_file_status
@@ -296,19 +725,17 @@ while true; do
     l)
       view_agent_log
       ;;
-    r)
-      show_menu
+    "?" | h)
+      view_help
       ;;
-    q|Q)
+    r)
+      GIT_AT=0
+      ;;
+    q | Q)
       # Quit hotkey deliberately disabled — pressing q used to be too easy to
       # hit by accident and would tear down the control center mid-session.
       # To quit the whole fleet, run: tmux kill-session -t "$SESSION"
-      echo ""
-      echo -e "  ${YELLOW}q is disabled.${NC} To quit the whole fleet:"
-      echo -e "    ${DIM}tmux kill-session -t $SESSION${NC}"
-      sleep 2
-      show_menu
+      flash "${YELLOW}q is disabled.${NC} To quit: tmux kill-session -t $SESSION"
       ;;
   esac
 done
-
