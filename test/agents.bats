@@ -22,6 +22,8 @@ setup() {
   . "$ROOT/lib/notify.sh"
   # shellcheck source=../lib/queue.sh
   . "$ROOT/lib/queue.sh"
+  # shellcheck source=../lib/pr.sh
+  . "$ROOT/lib/pr.sh"
 }
 
 teardown() {
@@ -124,6 +126,23 @@ task  "
   [ "$(cat "$Q")" = "third task" ]
 }
 
+@test "pr parse: passing, failing, running, none and draft" {
+  pr() {
+    printf '{"number":7,"state":"OPEN","isDraft":%s,"reviewDecision":"%s","url":"https://github.com/o/r/pull/7","statusCheckRollup":%s}' "$1" "$2" "$3" | fleet_pr_parse
+  }
+  [ "$(pr false APPROVED '[{"status":"COMPLETED","conclusion":"SUCCESS"}]')" = "7 OPEN pass APPROVED https://github.com/o/r/pull/7" ]
+  [ "$(pr false "" '[{"status":"COMPLETED","conclusion":"SUCCESS"},{"status":"COMPLETED","conclusion":"FAILURE"}]')" = "7 OPEN fail - https://github.com/o/r/pull/7" ]
+  [ "$(pr false "" '[{"status":"IN_PROGRESS","conclusion":""}]')" = "7 OPEN running - https://github.com/o/r/pull/7" ]
+  [ "$(pr false "" '[{"state":"PENDING"}]')" = "7 OPEN running - https://github.com/o/r/pull/7" ]
+  [ "$(pr true "" '[]')" = "7 DRAFT none - https://github.com/o/r/pull/7" ]
+}
+
+@test "pr parse: prints nothing for input that is not a pull request" {
+  [ -z "$(echo 'no pull requests found' | fleet_pr_parse)" ]
+  [ -z "$(echo '{"number":"7; rm","url":"https://x"}' | fleet_pr_parse)" ]
+  [ -z "$(echo '{"number":7,"url":"javascript:alert(1)"}' | fleet_pr_parse)" ]
+}
+
 # A private tmux server with a monitor pane and one agent pane in a git repo.
 # The agent's screen looks idle. Sets SESSION, REPO, PANE (the agent's id).
 start_agent_fleet() {
@@ -172,6 +191,18 @@ start_agent_fleet() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"1 queued"* ]]
   [ "$(fleet_queue_count "$FLEET_TASKS")" = "1" ]
+}
+
+@test "monitor --once: a cached pull request status is shown on the repo line" {
+  start_agent_fleet
+  STATE=$(fleet_state_init "$SESSION")
+  TOP=$(git -C "$REPO" rev-parse --show-toplevel)
+  mkdir -p "$STATE/pr"
+  echo "7 OPEN fail CHANGES_REQUESTED https://github.com/o/r/pull/7" \
+    > "$STATE/pr/$(cksum <<< "$TOP" | cut -d' ' -f1)"
+  run "$BIN/fleet-monitor" "$SESSION" --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PR #7 ✗ checks changes requested"* ]]
 }
 
 @test "y answers a waiting agent and p types a prompt into its pane" {

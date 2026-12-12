@@ -13,6 +13,7 @@ A tmux control center for running several Claude Code agents side by side. One p
 - **Prompt and approve from the monitor.** Press `p` to send a prompt to one agent or all of them, and `y` to answer a permission prompt after seeing what is being asked.
 - **Task queue.** Press `t` to keep a list of tasks, hand the next one to an agent, or let idle agents take them on their own.
 - **One worktree per agent.** `fleet --isolate` gives every agent its own git worktree and branch, so they never overwrite each other's edits.
+- **Pull request and CI status.** Each repo line shows its branch's pull request, whether checks pass, and the review state. `o` opens it in the browser.
 - **Token counts.** Each agent shows how much context it is carrying and how much it has written.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
 - **Launcher.** `fleet` asks how many agents you want and what they should work on, then builds a tmux session with the monitor on the left and agents stacked on the right.
@@ -31,7 +32,8 @@ TODO: an honest comparison with subagents, background agents and worktrees in Cl
 - bash, git and tmux 3.0 or newer
 - [fzf](https://github.com/junegunn/fzf) and [bat](https://github.com/sharkdp/bat)
 - [Claude Code](https://claude.com/claude-code) available as `claude`
-- `jq` for the verify hook, readable agent logs and token counts
+- `jq` for the verify hook, readable agent logs, token counts and pull request status
+- [GitHub CLI](https://cli.github.com) (`gh`), optional, for pull request status
 
 ## Setup
 
@@ -91,6 +93,7 @@ Inside the monitor:
 | `d` | Diff of an agent's work tree against `HEAD` |
 | `s` | File status and conflicts |
 | `l` | View an agent's log |
+| `o` | Open a repo's pull request in the browser |
 | `n` | Toggle desktop alerts |
 | `m` | Toggle mouse mode |
 | `r` | Refresh now |
@@ -134,6 +137,10 @@ Worktrees are not removed when the fleet ends, because they hold the agents' wor
 git worktree remove ../wt-myrepo-12345-1
 git branch -d fleet-12345-1
 ```
+
+### Pull requests
+
+If the [GitHub CLI](https://cli.github.com) and `jq` are installed, the monitor looks up the pull request for each repo's current branch about once a minute, in the background, and shows it on the repo line: `PR #37 ✓ checks approved`. Set `FLEET_PR=0` to turn the lookups off.
 
 ### Token counts
 

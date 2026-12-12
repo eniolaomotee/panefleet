@@ -14,6 +14,7 @@
 #   FLEET_NOTIFY      0 starts with desktop alerts off
 #   FLEET_NOTIFY_CMD  program run for each alert instead of a desktop
 #                     notification, with the title and body as arguments
+#   FLEET_PR          0 turns off pull request lookups through gh
 #   FLEET_TASKS       task queue file (default: panefleet.tasks in the repo's
 #                     git directory, so it is shared by fleets on that repo)
 
@@ -40,6 +41,8 @@ fi
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/notify.sh"
 # shellcheck source=../lib/queue.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/queue.sh"
+# shellcheck source=../lib/pr.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/pr.sh"
 
 STATE_DIR=$(fleet_state_init "$SESSION") || exit 1
 
@@ -47,6 +50,13 @@ REFRESH="${FLEET_REFRESH:-2}"
 [[ "$REFRESH" =~ ^[1-9][0-9]*$ ]] || REFRESH=2
 # Git is slower than reading panes, so repo data is refreshed less often.
 GIT_MAX_AGE=6
+# Pull request status needs a network call, so it is fetched in the background
+# and reused for a minute.
+PR_MAX_AGE=60
+PR_ON=1
+if [ "${FLEET_PR:-1}" = "0" ] || ! command -v gh >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  PR_ON=0
+fi
 # Token counts are re-read from the transcript at most this often.
 USAGE_MAX_AGE=20
 # An agent must have been quiet this long before the queue hands it a task.
@@ -153,7 +163,30 @@ REPO_TOP=()
 REPO_SUM=()
 REPO_FILES=()
 REPO_GRAPH=()
+REPO_PR=()
 GIT_AT=0
+
+# Start a background lookup of a repo's pull request unless a recent answer
+# or a lookup in flight already exists. The answer lands in the given file.
+refresh_pr() {
+  local top="$1" file="$2" lock="$2.lock" mtime
+  if [ "$PR_ON" != 1 ] || [ "$ONCE" != 0 ]; then
+    return 0
+  fi
+  mtime=$(fleet_mtime "$file")
+  if [ -n "$mtime" ] && [ $((NOW - mtime)) -lt "$PR_MAX_AGE" ]; then
+    return 0
+  fi
+  mtime=$(fleet_mtime "$lock")
+  if [ -n "$mtime" ] && [ $((NOW - mtime)) -lt 120 ]; then
+    return 0
+  fi
+  : > "$lock"
+  (
+    fleet_pr_fetch "$top" > "$file.tmp" && mv "$file.tmp" "$file"
+    rm -f "$lock"
+  ) >/dev/null 2>&1 &
+}
 
 # The queue file lives in the repo's git directory unless FLEET_TASKS says
 # otherwise, so tasks outlive a single fleet. Falls back to the state dir.
@@ -176,7 +209,9 @@ refresh_git() {
   REPO_SUM=()
   REPO_FILES=()
   REPO_GRAPH=()
-    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+  REPO_PR=()
+  (umask 077 && mkdir -p "$STATE_DIR/pr")
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
     path="${P_PATH[$i]}"
     [ -d "$path" ] || continue
     top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null) || continue
@@ -192,6 +227,8 @@ refresh_git() {
     REPO_SUM+=("$(fleet_git_summary "$top")")
     REPO_FILES+=("$(git -C "$top" status --short 2>/dev/null)")
     REPO_GRAPH+=("$(fleet_git_graph "$top" 60)")
+    REPO_PR+=("$STATE_DIR/pr/$(cksum <<< "$top" | cut -d' ' -f1)")
+    refresh_pr "$top" "${REPO_PR[$((${#REPO_PR[@]} - 1))]}"
   done
   GIT_AT="$NOW"
 }
@@ -431,6 +468,35 @@ dispatch_queue() {
   done
 }
 
+# Describe a repo's pull request from its cached status line. Result in PR_BITS.
+PR_BITS=""
+pr_bits() {
+  local file="$1" num="" st="" checks="" review="" url=""
+  PR_BITS=""
+  if [ -z "$file" ] || [ ! -f "$file" ]; then
+    return 0
+  fi
+  read -r num st checks review url < "$file"
+  [[ "$num" =~ ^[0-9]+$ ]] || return 0
+  PR_BITS="  ${BOLD}PR #$num${NC}"
+  case "$st" in
+    MERGED) PR_BITS="$PR_BITS ${DIM}merged${NC}" && return 0 ;;
+    CLOSED) PR_BITS="$PR_BITS ${DIM}closed${NC}" && return 0 ;;
+    DRAFT) PR_BITS="$PR_BITS ${DIM}draft${NC}" ;;
+  esac
+  case "$checks" in
+    pass) PR_BITS="$PR_BITS ${GREEN}✓ checks${NC}" ;;
+    fail) PR_BITS="$PR_BITS ${RED}✗ checks${NC}" ;;
+    running) PR_BITS="$PR_BITS ${YELLOW}… checks${NC}" ;;
+  esac
+  case "$review" in
+    APPROVED) PR_BITS="$PR_BITS ${GREEN}approved${NC}" ;;
+    CHANGES_REQUESTED) PR_BITS="$PR_BITS ${RED}changes requested${NC}" ;;
+    REVIEW_REQUIRED) PR_BITS="$PR_BITS ${DIM}review needed${NC}" ;;
+  esac
+  : "$url"
+}
+
 put_repo() {
   local r="$1" budget="$2"
   local top="${REPO_TOP[$r]}" files="${REPO_FILES[$r]}" graph="${REPO_GRAPH[$r]}"
@@ -444,6 +510,8 @@ put_repo() {
   [ -z "$bits" ] && bits=" ${DIM}clean${NC}"
   [ "${ahead:-0}" -gt 0 ] && bits="$bits ${DIM}↑${ahead}${NC}"
   [ "${behind:-0}" -gt 0 ] && bits="$bits ${DIM}↓${behind}${NC}"
+  pr_bits "${REPO_PR[$r]}"
+  bits="$bits$PR_BITS"
   put "${DIM}━━${NC} ${BOLD}${top##*/}${NC}  ${CYAN}${branch:-?}${NC} $bits"
   budget=$((budget - 1))
 
@@ -554,7 +622,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -636,6 +704,7 @@ view_help() {
   echo -e "  ${CYAN}d${NC}    diff of an agent's work tree against HEAD"
   echo -e "  ${CYAN}s${NC}    changed files per agent, with overlap warnings"
   echo -e "  ${CYAN}l${NC}    what an agent was asked, what it said and what it ran"
+  echo -e "  ${CYAN}o${NC}    open a repo's pull request in the browser"
   echo ""
   echo -e "  ${CYAN}n${NC}    toggle desktop alerts       ${CYAN}m${NC}  toggle mouse       ${CYAN}r${NC}  refresh now"
   echo ""
@@ -803,6 +872,54 @@ view_tasks() {
     esac
   done
   view_end
+}
+
+# Ask which repo when the agents work in more than one. Prints its position.
+pick_repo() {
+  local i pick
+  if [ "${#REPO_TOP[@]}" -eq 1 ]; then
+    echo 0
+    return
+  fi
+  for ((i = 0; i < ${#REPO_TOP[@]}; i++)); do
+    echo -e "  ${CYAN}[$((i + 1))]${NC}  ${REPO_TOP[$i]}" >&2
+  done
+  echo "" >&2
+  echo -ne "  Repo number (or ${DIM}q${NC} to cancel): " >&2
+  read -r -n 1 pick
+  echo "" >&2
+  if ! [[ "$pick" =~ ^[1-9]$ ]] || [ "$pick" -gt "${#REPO_TOP[@]}" ]; then
+    return 1
+  fi
+  echo $((pick - 1))
+}
+
+open_pr() {
+  local r=0 num="" st="" checks="" review="" url=""
+  if [ "${#REPO_TOP[@]}" -eq 0 ]; then
+    flash "Agents are not inside a git repo"
+    return
+  fi
+  if [ "${#REPO_TOP[@]}" -gt 1 ]; then
+    view_begin
+    echo -e "${BOLD}Open pull request${NC}"
+    echo ""
+    r=$(pick_repo) || r=""
+    view_end
+    [ -n "$r" ] || return
+  fi
+  [ -f "${REPO_PR[$r]}" ] && read -r num st checks review url < "${REPO_PR[$r]}"
+  : "$st" "$checks" "$review"
+  if ! [[ "$num" =~ ^[0-9]+$ ]] || ! [[ "$url" =~ ^https://[^[:space:]]+$ ]]; then
+    flash "No pull request found for this branch"
+    return
+  fi
+  if command -v open >/dev/null 2>&1; then
+    open "$url" >/dev/null 2>&1
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" >/dev/null 2>&1 &
+  fi
+  flash "Opened PR #$num"
 }
 
 view_graph() {
@@ -1089,6 +1206,9 @@ while true; do
       ;;
     t)
       view_tasks
+      ;;
+    o)
+      open_pr
       ;;
     n)
       if [ "$(cat "$NOTIFY_FILE" 2>/dev/null)" = "on" ]; then
