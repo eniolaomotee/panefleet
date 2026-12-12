@@ -50,7 +50,6 @@ else
 fi
 
 RULE="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-SEP=$'\037'
 HOST=$(hostname 2>/dev/null)
 FLEET_NAME=$(cat "$STATE_DIR/name" 2>/dev/null)
 NOW=0
@@ -66,12 +65,15 @@ MON_H=24
 HIDDEN=0
 
 read_panes() {
-  local idx id active zoomed w h path title seen=0
+  local idx id active zoomed w h path title seen=0 n
   P_IDX=()
   P_ID=()
   P_PATH=()
   P_TITLE=()
-  while IFS="$SEP" read -r idx id active zoomed w h path title; do
+  # Fields are split on "|". The path comes last so it may contain one. Titles
+  # are free text too, so they are read in a second pass. A control character
+  # would be a safer separator, but tmux 3.4 prints those escaped.
+  while IFS='|' read -r idx id active zoomed w h path; do
     [ -n "$idx" ] || continue
     seen=1
     if [ "$idx" = "0" ]; then
@@ -87,9 +89,16 @@ read_panes() {
     P_IDX+=("$idx")
     P_ID+=("$id")
     P_PATH+=("$path")
-    P_TITLE+=("$title")
+    P_TITLE+=("")
   done < <(tmux list-panes -t "$SESSION:0" -F \
-    "#{pane_index}${SEP}#{pane_id}${SEP}#{pane_active}${SEP}#{window_zoomed_flag}${SEP}#{pane_width}${SEP}#{pane_height}${SEP}#{pane_current_path}${SEP}#{pane_title}" 2>/dev/null)
+    "#{pane_index}|#{pane_id}|#{pane_active}|#{window_zoomed_flag}|#{pane_width}|#{pane_height}|#{pane_current_path}" 2>/dev/null)
+  while IFS='|' read -r idx title; do
+    for ((n = 0; n < ${#P_IDX[@]}; n++)); do
+      if [ "${P_IDX[$n]}" = "$idx" ]; then
+        P_TITLE[n]="$title"
+      fi
+    done
+  done < <(tmux list-panes -t "$SESSION:0" -F "#{pane_index}|#{pane_title}" 2>/dev/null)
   [ "$seen" = 1 ]
 }
 
