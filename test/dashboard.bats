@@ -9,6 +9,8 @@ setup() {
   export XDG_STATE_HOME="$WORK/state"
   # shellcheck source=../lib/dashboard.sh
   . "$ROOT/lib/dashboard.sh"
+  # shellcheck source=../lib/claude.sh
+  . "$ROOT/lib/claude.sh"
 }
 
 teardown() {

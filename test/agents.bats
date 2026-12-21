@@ -1,0 +1,112 @@
+#!/usr/bin/env bats
+# Tests for the parts of the control center that act on agents. The helpers
+# are tested as plain functions; single frames of the monitor are rendered
+# against a real tmux server on a private socket.
+
+setup() {
+  ROOT="$BATS_TEST_DIRNAME/.."
+  BIN="$ROOT/bin"
+  WORK="$(mktemp -d)"
+  export XDG_STATE_HOME="$WORK/state"
+  export CLAUDE_CONFIG_DIR="$WORK/claude"
+  mkdir -p "$CLAUDE_CONFIG_DIR/sessions" "$CLAUDE_CONFIG_DIR/projects/-demo"
+  # shellcheck source=../lib/state.sh
+  . "$ROOT/lib/state.sh"
+  # shellcheck source=../lib/dashboard.sh
+  . "$ROOT/lib/dashboard.sh"
+  # shellcheck source=../lib/claude.sh
+  . "$ROOT/lib/claude.sh"
+}
+
+teardown() {
+  if [ -n "${E2E_TMPDIR:-}" ]; then
+    TMUX_TMPDIR="$E2E_TMPDIR" tmux kill-server 2>/dev/null || true
+    rm -rf "$E2E_TMPDIR"
+  fi
+  rm -rf "$WORK"
+}
+
+write_transcript() {
+  cat > "$CLAUDE_CONFIG_DIR/projects/-demo/$1.jsonl" <<'JSONL'
+{"type":"user","timestamp":"2026-12-09T21:40:00.000Z","message":{"role":"user","content":"fix the login bug"}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","usage":{"input_tokens":10,"output_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0},"content":[{"type":"thinking","thinking":"x"}]}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","usage":{"input_tokens":10,"output_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0},"content":[{"type":"tool_use","name":"Bash","input":{"command":"pytest"}}]}}
+{"type":"assistant","isSidechain":true,"message":{"id":"side","role":"assistant","usage":{"input_tokens":9,"output_tokens":999,"cache_read_input_tokens":9},"content":[{"type":"text","text":"subagent"}]}}
+{"type":"pr-link","prUrl":"https://github.com/o/r/pull/7"}
+{"type":"assistant","message":{"id":"m2","role":"assistant","usage":{"input_tokens":5,"output_tokens":50,"cache_read_input_tokens":2000,"cache_creation_input_tokens":500},"content":[{"type":"text","text":"All tests pass."}]}}
+JSONL
+}
+
+@test "sessions: one line per pane of this fleet, newest session wins" {
+  echo '{"sessionId":"old-1","tmux":"fleet-7:@1.%3","updatedAt":100,"status":"busy"}' > "$CLAUDE_CONFIG_DIR/sessions/1.json"
+  echo '{"sessionId":"new-2","tmux":"fleet-7:@1.%3","updatedAt":200,"status":"idle"}' > "$CLAUDE_CONFIG_DIR/sessions/2.json"
+  echo '{"sessionId":"s-3","tmux":"fleet-7:@1.%4","updatedAt":150,"status":"busy"}' > "$CLAUDE_CONFIG_DIR/sessions/3.json"
+  echo '{"sessionId":"s-4","tmux":"fleet-77:@1.%3","updatedAt":999,"status":"busy"}' > "$CLAUDE_CONFIG_DIR/sessions/4.json"
+  echo '{"sessionId":"s-5","updatedAt":999,"status":"busy"}' > "$CLAUDE_CONFIG_DIR/sessions/5.json"
+  run fleet_claude_sessions fleet-7
+  [ "$status" -eq 0 ]
+  [ "$(sort <<< "$output")" = "%3 idle new-2
+%4 busy s-3" ]
+}
+
+@test "sessions: a session id that is not a plain id is ignored" {
+  echo '{"sessionId":"../../etc","tmux":"fleet-7:@1.%3","updatedAt":1,"status":"idle"}' > "$CLAUDE_CONFIG_DIR/sessions/1.json"
+  run fleet_claude_sessions fleet-7
+  [ -z "$output" ]
+  run fleet_claude_transcript_by_id "../../etc"
+  [ "$status" -ne 0 ]
+}
+
+@test "usage: context is the last request, output counts each reply once" {
+  write_transcript s-1
+  run fleet_usage "$CLAUDE_CONFIG_DIR/projects/-demo/s-1.jsonl"
+  [ "$output" = "2505 150" ]
+}
+
+@test "tokens are shortened to k and M" {
+  [ "$(fleet_tokens 850)" = "850" ]
+  [ "$(fleet_tokens 12999)" = "12k" ]
+  [ "$(fleet_tokens 1250000)" = "1.2M" ]
+  [ -z "$(fleet_tokens x)" ]
+}
+
+# A private tmux server with a monitor pane and one agent pane in a git repo.
+# The agent's screen looks idle. Sets SESSION, REPO, PANE (the agent's id).
+start_agent_fleet() {
+  E2E_TMPDIR="$(mktemp -d /tmp/pf.XXXXXX)"
+  export TMUX_TMPDIR="$E2E_TMPDIR"
+  unset TMUX
+  SESSION="fleet-4343"
+  REPO="$WORK/demo-repo"
+  mkdir -p "$REPO"
+  git -C "$REPO" init -q -b main
+  git -C "$REPO" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  tmux new-session -d -s "$SESSION" -x 140 -y 40 -c "$REPO"
+  tmux split-window -t "$SESSION:0" -c "$REPO" "printf '⏺ Refactoring the parser\n'; sleep 60"
+  sleep 1
+  PANE=$(tmux list-panes -t "$SESSION:0" -F '#{pane_index} #{pane_id}' | awk '$1 == 1 { print $2 }')
+}
+
+@test "monitor --once: Claude's session record sets the state, tokens are shown" {
+  start_agent_fleet
+  # The screen looks idle; only Claude's record says the agent is busy.
+  echo "{\"sessionId\":\"s-1\",\"tmux\":\"$SESSION:@0.$PANE\",\"updatedAt\":1,\"status\":\"busy\"}" \
+    > "$CLAUDE_CONFIG_DIR/sessions/1.json"
+  write_transcript s-1
+
+  run "$BIN/fleet-monitor" "$SESSION" --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 agent · 1 working"* ]]
+  [[ "$output" == *"[1] ● working"* ]]
+  [[ "$output" == *"ctx 2k · out 150"* ]]
+  [[ "$output" == *"⏺ Refactoring the parser"* ]]
+}
+
+@test "monitor --once: without a session record the screen decides" {
+  start_agent_fleet
+  run "$BIN/fleet-monitor" "$SESSION" --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[1] ○ idle"* ]]
+  [[ "$output" != *"ctx "* ]]
+}
+

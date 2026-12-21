@@ -132,25 +132,11 @@ fleet_claude_dir() {
 
 # Print the transcript file of the Claude session running in a tmux pane.
 # Arguments: tmux session name, pane id (like %8). Fails if there is none.
+# Requires lib/claude.sh.
 fleet_claude_transcript() {
-  local session="$1" pane_id="$2" dir sid file
-  command -v jq >/dev/null 2>&1 || return 1
-  dir=$(fleet_claude_dir)
-  [ -d "$dir/sessions" ] || return 1
-  # Session files record where the session runs as "<tmux session>:@win.%pane".
-  # Take the most recently updated match: pane ids are reused over time.
-  sid=$(jq -r --arg s "$session" --arg p "$pane_id" '
-      select((.tmux // "") | (startswith($s + ":") and endswith("." + $p)))
-      | "\(.updatedAt // .startedAt // 0) \(.sessionId // "")"' \
-    "$dir"/sessions/*.json 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2)
-  [[ "$sid" =~ ^[A-Za-z0-9-]+$ ]] || return 1
-  for file in "$dir"/projects/*/"$sid".jsonl; do
-    if [ -f "$file" ]; then
-      printf '%s\n' "$file"
-      return 0
-    fi
-  done
-  return 1
+  local session="$1" pane_id="$2" sid
+  sid=$(fleet_claude_sessions "$session" | awk -v p="$pane_id" '$1 == p { print $3 }')
+  fleet_claude_transcript_by_id "$sid"
 }
 
 # Print a transcript as a readable log: what the user asked, what the agent
