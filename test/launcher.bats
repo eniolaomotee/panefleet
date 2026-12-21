@@ -240,3 +240,35 @@ CASES
   done
   [ ! -e "$BASE/$SESSION" ]
 }
+
+@test "--isolate gives every agent its own worktree and branch" {
+  need_tmux
+  git init -q -b main
+  git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  launch 2 --agents 2 --isolate
+  ID="${SESSION#fleet-}"
+  for n in 1 2; do
+    TREE="$WORK/wt-project-$ID-$n"
+    [ -d "$TREE" ]
+    [ "$(git -C "$TREE" branch --show-current)" = "fleet-$ID-$n" ]
+  done
+  # Each agent started in a different worktree, none in the main checkout.
+  [ "$(cat "$OUT"/cwd-*.txt | sort -u | wc -l | tr -d ' ')" = "2" ]
+  refute grep -qx "$(pwd -P)" "$OUT"/cwd-*.txt
+}
+
+@test "--isolate is refused outside a git repo, with --worktree, or without a commit" {
+  run "$BIN/fleet" --agents 2 --isolate --no-attach
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"inside a git repo"* ]]
+
+  git init -q -b main
+  run "$BIN/fleet" --agents 2 --isolate --no-attach
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"at least one commit"* ]]
+
+  run "$BIN/fleet" --agents 2 --isolate --worktree x --no-attach
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"cannot be combined"* ]]
+  [ ! -d "$BASE" ]
+}

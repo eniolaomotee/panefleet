@@ -9,6 +9,7 @@ A tmux control center for running several Claude Code agents side by side. One p
 ## What it does
 
 - **Live dashboard.** The monitor redraws every two seconds. Each agent shows as working, waiting on you, or idle (and for how long), with its current task and its latest line of output. Below that, each repo shows its branch, changed files and commit graph.
+- **One worktree per agent.** `fleet --isolate` gives every agent its own git worktree and branch, so they never overwrite each other's edits.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
 - **Launcher.** `fleet` asks how many agents you want and what they should work on, then builds a tmux session with the monitor on the left and agents stacked on the right.
 - **Phase mode.** Pick a markdown plan, select its `### Phase` sections, and each agent starts with that phase as its prompt.
@@ -54,6 +55,7 @@ fleet --agents 3                                   # three agents in the current
 fleet --feature "CSV export" --agents 2 --repo ~/code/api
 fleet --plan docs/plan.md --phase "Phase 2"        # brief agents from one section of a plan
 fleet --agents 2 --worktree feature/login          # work in a new git worktree
+fleet --agents 3 --isolate                         # one worktree and branch per agent
 ```
 
 | Option | Meaning |
@@ -65,6 +67,7 @@ fleet --agents 2 --worktree feature/login          # work in a new git worktree
 | `--plan FILE` | Brief agents from a markdown plan. Each `### Phase ...` section becomes one group of agents. |
 | `--phase TEXT` | With `--plan`: only the phase whose heading contains TEXT. Repeatable. Default: every phase. |
 | `--worktree NAME` | Create git worktree `../wt-NAME` on a new branch `NAME` and run the agents there. |
+| `--isolate` | Give every agent its own git worktree `../wt-REPO-ID-N` on branch `fleet-ID-N`. Not with `--worktree`. |
 | `--no-attach` | Create the session and print its name without attaching. |
 | `-h`, `--help` | Show the help text. |
 
@@ -92,6 +95,17 @@ The dashboard reads each agent's state from what is on its screen:
 | `● working` | The agent is running a turn |
 | `◆ needs you` | It is waiting on a question or a permission prompt |
 | `○ idle 5m` | Nothing on its screen has changed for that long |
+
+### Isolation
+
+Without `--isolate`, all agents edit the same checkout. With it, agent N works in `../wt-<repo>-<id>-N` on a new branch `fleet-<id>-N` cut from the current `HEAD`. The monitor then shows one repo section per agent, and `s` warns about any file changed in more than one worktree, which is a merge conflict in the making.
+
+Worktrees are not removed when the fleet ends, because they hold the agents' work. When you are done with one:
+
+```bash
+git worktree remove ../wt-myrepo-12345-1
+git branch -d fleet-12345-1
+```
 
 Set `FLEET_REFRESH` to a whole number of seconds to change the redraw interval. While you are zoomed into an agent the monitor is off screen and does no work. `fleet-monitor <session> --once` prints a single frame and exits, which is handy in scripts.
 

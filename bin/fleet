@@ -28,6 +28,9 @@ Options:
                        Repeat for several phases. Default: every phase.
       --worktree NAME  Create git worktree ../wt-NAME on a new branch NAME
                        and run the agents there
+      --isolate        Give every agent its own git worktree and branch
+                       (../wt-REPO-ID-N on branch fleet-ID-N), so agents
+                       never edit the same files on disk
       --no-attach      Create the session and print its name, do not attach
   -h, --help           Show this help
 
@@ -35,6 +38,7 @@ Examples:
   fleet --agents 3
   fleet --feature "CSV export" --agents 2 --repo ~/code/api
   fleet --plan docs/plan.md --phase "Phase 2" --no-attach
+  fleet --agents 3 --isolate
 USAGE
 }
 
@@ -56,6 +60,7 @@ OPT_FEATURE=""
 OPT_PLAN=""
 OPT_PHASES=()
 OPT_WORKTREE=""
+ISOLATE=0
 
 if [ "$#" -gt 0 ]; then
   INTERACTIVE=0
@@ -69,6 +74,11 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-attach)
       ATTACH=0
+      shift
+      continue
+      ;;
+    --isolate)
+      ISOLATE=1
       shift
       continue
       ;;
@@ -108,6 +118,17 @@ if [ "$INTERACTIVE" = 0 ]; then
   fi
   if [ "${#OPT_PHASES[@]}" -gt 0 ] && [ -z "$OPT_PLAN" ]; then
     die "--phase needs --plan"
+  fi
+  if [ "$ISOLATE" = 1 ]; then
+    if [ -n "$OPT_WORKTREE" ]; then
+      die "--isolate and --worktree cannot be combined"
+    fi
+    if ! git -C "$OPT_REPO" rev-parse --show-toplevel >/dev/null 2>&1; then
+      die "--isolate needs --repo to be inside a git repo: $OPT_REPO"
+    fi
+    if ! git -C "$OPT_REPO" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      die "--isolate needs a repo with at least one commit: $OPT_REPO"
+    fi
   fi
   if [ -n "$OPT_WORKTREE" ]; then
     if [ -n "$OPT_PLAN" ] || [ -n "$OPT_FEATURE" ]; then
@@ -496,6 +517,55 @@ if [ "$TOTAL_AGENTS" -eq 0 ]; then
   echo "No agents to launch."
   tmux kill-session -t "$FLEET_SESSION" 2>/dev/null
   exit 1
+fi
+
+# -------------------------------
+# Isolation: one git worktree per agent
+# -------------------------------
+# Agents that share a checkout overwrite each other's edits and fight over
+# the git index. With isolation each agent gets its own worktree on its own
+# branch, next to the repo. The worktrees are left in place when the fleet
+# ends, because they hold the agents' work.
+
+if [ "$INTERACTIVE" = 1 ] && [ "$TOTAL_AGENTS" -gt 1 ] && [ "$WORKTREE" != "y" ]; then
+  echo ""
+  read -r -p "Give each agent its own git worktree? (y/n) " ISOLATE_ANSWER
+  if [ "$ISOLATE_ANSWER" == "y" ]; then
+    ISOLATE=1
+  fi
+fi
+
+if [ "$ISOLATE" = 1 ]; then
+  FLEET_ID="${FLEET_SESSION#fleet-}"
+  MADE_TREES=()
+  MADE_BRANCHES=()
+  ISOLATE_TOP=""
+  for ((i=0;i<TOTAL_AGENTS;i++)); do
+    ISOLATE_ERR=""
+    ISOLATE_TOP=$(git -C "${AGENT_WORKDIRS[$i]}" rev-parse --show-toplevel 2>/dev/null) \
+      || ISOLATE_ERR="${AGENT_WORKDIRS[$i]} is not inside a git repo"
+    TREE_BRANCH="fleet-${FLEET_ID}-$((i + 1))"
+    TREE_PATH="$(dirname "$ISOLATE_TOP")/wt-$(basename "$ISOLATE_TOP")-${FLEET_ID}-$((i + 1))"
+    if [ -z "$ISOLATE_ERR" ] \
+      && ! git -C "$ISOLATE_TOP" worktree add -q "$TREE_PATH" -b "$TREE_BRANCH" >/dev/null 2>&1; then
+      ISOLATE_ERR="could not create worktree $TREE_PATH"
+    fi
+    if [ -n "$ISOLATE_ERR" ]; then
+      echo "fleet: $ISOLATE_ERR" >&2
+      # Undo the worktrees made so far: they are new and hold no work yet.
+      for ((j=0;j<${#MADE_TREES[@]};j++)); do
+        git -C "$ISOLATE_TOP" worktree remove --force "${MADE_TREES[$j]}" 2>/dev/null
+        git -C "$ISOLATE_TOP" branch -D "${MADE_BRANCHES[$j]}" >/dev/null 2>&1
+      done
+      tmux kill-session -t "$FLEET_SESSION" 2>/dev/null
+      fleet_state_remove "$FLEET_SESSION"
+      exit 1
+    fi
+    MADE_TREES+=("$TREE_PATH")
+    MADE_BRANCHES+=("$TREE_BRANCH")
+    AGENT_WORKDIRS[i]="$TREE_PATH"
+    echo "Agent $((i + 1)): worktree $TREE_PATH on branch $TREE_BRANCH"
+  done
 fi
 
 # Create agent panes by splitting from pane 0
