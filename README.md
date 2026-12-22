@@ -9,6 +9,7 @@ A tmux control center for running several Claude Code agents side by side. One p
 ## What it does
 
 - **Live dashboard.** The monitor redraws every two seconds. Each agent shows as working, waiting on you, or idle (and for how long), with its current task and its latest line of output. Below that, each repo shows its branch, changed files and commit graph.
+- **Alerts.** A desktop notification and a bell when an agent starts waiting on you or finishes a turn, so you can look away.
 - **One worktree per agent.** `fleet --isolate` gives every agent its own git worktree and branch, so they never overwrite each other's edits.
 - **Token counts.** Each agent shows how much context it is carrying and how much it has written.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
@@ -85,6 +86,7 @@ Inside the monitor:
 | `d` | Diff of an agent's work tree against `HEAD` |
 | `s` | File status and conflicts |
 | `l` | View an agent's log |
+| `n` | Toggle desktop alerts |
 | `m` | Toggle mouse mode |
 | `r` | Refresh now |
 | `?` | Help |
@@ -98,6 +100,12 @@ The dashboard reads each agent's state from what is on its screen:
 | `○ idle 5m` | Nothing on its screen has changed for that long |
 
 Where Claude Code records an agent as busy or idle, that record is used instead of the screen. A prompt on screen still counts as `needs you`.
+
+### Alerts
+
+When an agent starts waiting on you, or finishes a turn, the monitor rings the terminal bell and shows a desktop notification (macOS Notification Center, or `notify-send` on Linux). The agent whose pane you are in is skipped. Press `n` to switch alerts off and on, or start with `FLEET_NOTIFY=0`.
+
+To send alerts somewhere else, set `FLEET_NOTIFY_CMD` to a program. It is run for each alert with the title and the body as its two arguments.
 
 ### Isolation
 
@@ -114,7 +122,7 @@ git branch -d fleet-12345-1
 
 `ctx` is the size of the agent's latest request, a measure of how full its context is. `out` is the total it has written. Both come from Claude Code's transcript. The monitor shows counts, not prices.
 
-Set `FLEET_REFRESH` to a whole number of seconds to change the redraw interval. While you are zoomed into an agent the monitor is off screen and does no work. `fleet-monitor <session> --once` prints a single frame and exits, which is handy in scripts.
+Set `FLEET_REFRESH` to a whole number of seconds to change the redraw interval. While you are zoomed into an agent the monitor skips drawing but keeps watching the agents, so alerts still work. `fleet-monitor <session> --once` prints a single frame and exits, which is handy in scripts.
 
 To stop everything: `tmux kill-session -t <session-name>`. The session name is shown at the top of the monitor.
 

@@ -9,6 +9,8 @@ setup() {
   WORK="$(mktemp -d)"
   export XDG_STATE_HOME="$WORK/state"
   export CLAUDE_CONFIG_DIR="$WORK/claude"
+  # Never raise a real desktop notification from a test.
+  export FLEET_NOTIFY=0
   mkdir -p "$CLAUDE_CONFIG_DIR/sessions" "$CLAUDE_CONFIG_DIR/projects/-demo"
   # shellcheck source=../lib/state.sh
   . "$ROOT/lib/state.sh"
@@ -16,6 +18,8 @@ setup() {
   . "$ROOT/lib/dashboard.sh"
   # shellcheck source=../lib/claude.sh
   . "$ROOT/lib/claude.sh"
+  # shellcheck source=../lib/notify.sh
+  . "$ROOT/lib/notify.sh"
 }
 
 teardown() {
@@ -68,6 +72,29 @@ JSONL
   [ "$(fleet_tokens 12999)" = "12k" ]
   [ "$(fleet_tokens 1250000)" = "1.2M" ]
   [ -z "$(fleet_tokens x)" ]
+}
+
+@test "transition: alert when an agent starts waiting or finishes, not otherwise" {
+  [ "$(fleet_transition working waiting)" = "needs" ]
+  [ "$(fleet_transition idle waiting)" = "needs" ]
+  [ "$(fleet_transition working idle)" = "done" ]
+  [ -z "$(fleet_transition waiting idle)" ]
+  [ -z "$(fleet_transition idle working)" ]
+  [ -z "$(fleet_transition working working)" ]
+  # First sighting is not a change.
+  [ -z "$(fleet_transition "" waiting)" ]
+}
+
+# shellcheck disable=SC2016  # the literal $ signs are the point of the test
+@test "notify runs FLEET_NOTIFY_CMD with the title and body as arguments" {
+  printf '#!/bin/sh\nprintf "%%s|%%s\\n" "$1" "$2" > "%s/note.txt"\n' "$WORK" > "$WORK/hook"
+  chmod +x "$WORK/hook"
+  FLEET_NOTIFY_CMD="$WORK/hook" fleet_notify "api: Agent-1 needs you" 'say "hi"; rm -rf $HOME'
+  for _ in $(seq 1 30); do
+    [ -f "$WORK/note.txt" ] && break
+    sleep 0.1
+  done
+  [ "$(cat "$WORK/note.txt")" = 'api: Agent-1 needs you|say "hi"; rm -rf $HOME' ]
 }
 
 # A private tmux server with a monitor pane and one agent pane in a git repo.
