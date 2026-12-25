@@ -10,6 +10,7 @@ A tmux control center for running several Claude Code agents side by side. One p
 
 - **Live dashboard.** The monitor redraws every two seconds. Each agent shows as working, waiting on you, or idle (and for how long), with its current task and its latest line of output. Below that, each repo shows its branch, changed files and commit graph.
 - **Alerts.** A desktop notification and a bell when an agent starts waiting on you or finishes a turn, so you can look away.
+- **Prompt and approve from the monitor.** Press `p` to send a prompt to one agent or all of them, and `y` to answer a permission prompt after seeing what is being asked.
 - **One worktree per agent.** `fleet --isolate` gives every agent its own git worktree and branch, so they never overwrite each other's edits.
 - **Token counts.** Each agent shows how much context it is carrying and how much it has written.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
@@ -82,6 +83,8 @@ Inside the monitor:
 | `1` to `9` | Zoom into an agent |
 | `F2` | Return to the monitor from any agent |
 | `f` | Focus an agent without zooming |
+| `p` | Send a prompt to one agent or all agents |
+| `y` | Answer an agent that is waiting on a permission prompt |
 | `g` | Full git graph of a repo |
 | `d` | Diff of an agent's work tree against `HEAD` |
 | `s` | File status and conflicts |
@@ -106,6 +109,10 @@ Where Claude Code records an agent as busy or idle, that record is used instead 
 When an agent starts waiting on you, or finishes a turn, the monitor rings the terminal bell and shows a desktop notification (macOS Notification Center, or `notify-send` on Linux). The agent whose pane you are in is skipped. Press `n` to switch alerts off and on, or start with `FLEET_NOTIFY=0`.
 
 To send alerts somewhere else, set `FLEET_NOTIFY_CMD` to a program. It is run for each alert with the title and the body as its two arguments.
+
+### Prompting and approving
+
+`p` asks which agent (or `a` for all), takes one line of text and types it into the agent's pane. `y` shows the bottom of a waiting agent's screen so you can read the question, then `y` accepts the highlighted choice and `n` rejects it. Nothing is ever approved without that second key.
 
 ### Isolation
 
@@ -188,6 +195,7 @@ State is removed when the session ends. Anything left behind by a crash is clear
 - **tmux key bindings are server-wide.** The monitor binds `F2`, the mouse wheel and drag-to-copy in the root table, which affects your other tmux sessions until the server restarts.
 - **Agent state is a screen reading.** Working, waiting and idle are detected from text Claude Code prints. A change to its interface can make an agent show as idle until the patterns in `lib/dashboard.sh` are updated. Other programs in a pane always show as idle.
 - **Several features depend on Claude Code's files.** Busy and idle status, readable logs and token counts find an agent's session and transcript through `~/.claude/sessions` and `~/.claude/projects`, which are not a documented interface. If their layout changes, status falls back to reading the screen, logs fall back to the raw pane log, and token counts disappear.
+- **Prompts are typed, not delivered.** `p` and `y` send keystrokes to the agent's pane. They assume the agent is at its input box or prompt.
 - **No config file.** The launcher takes flags, but there is no way yet to save defaults.
 - **The key bindings stay registered until the tmux server restarts.** They only act inside fleet sessions (see [Key bindings and your other tmux sessions](#key-bindings-and-your-other-tmux-sessions)), but `tmux list-keys` will still show the wrappers after a fleet ends.
 - **The launcher is interactive only.** There are no flags or config file yet.
