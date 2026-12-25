@@ -87,6 +87,7 @@ Inside the monitor:
 | `1` to `9` | Zoom into an agent |
 | `F2` | Return to the monitor from any agent |
 | `f` | Focus an agent without zooming |
+| `a` | Add an agent to this fleet |
 | `p` | Send a prompt to one agent or all agents |
 | `y` | Answer an agent that is waiting on a permission prompt |
 | `t` | Task queue |
@@ -128,6 +129,19 @@ To send alerts somewhere else, set `FLEET_NOTIFY_CMD` to a program. It is run fo
 The file is `panefleet.tasks` inside the repo's git directory, so it is not tracked and is shared by every fleet on that repo. Set `FLEET_TASKS` to use another file. You can edit it with any editor.
 
 A task is typed into the agent as a prompt. If you had a half-typed prompt in that agent's input box, the task is added to it, which is why auto mode waits for the agent to be quiet and skips your current pane.
+
+### Adding an agent to a running fleet
+
+A fleet does not have to keep the size it was launched with. Press `a` in the monitor, or run `fleet add` from any terminal:
+
+```bash
+fleet add                       # one more agent in the fleet you are in, or the only one running
+fleet add --name Reviewer       # with a name
+fleet add --agents 2 --session fleet-12345
+fleet add --feature "CSV export"
+```
+
+The new agent gets a pane under the others, a name, a log and a briefing prompt, and the monitor lists it on its next redraw. It starts in the directory the fleet was launched on (`--repo` picks another). In a fleet launched with `--isolate`, or with `fleet add --isolate`, it gets its own worktree and branch like the rest. With more than one fleet running and a terminal outside all of them, `--session` is required.
 
 ### Isolation
 

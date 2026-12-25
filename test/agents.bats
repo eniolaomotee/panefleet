@@ -155,12 +155,17 @@ task  "
   [ -z "$(echo '{"number":7,"url":"javascript:alert(1)"}' | fleet_pr_parse)" ]
 }
 
-# A private tmux server with a monitor pane and one agent pane in a git repo.
-# The agent's screen looks idle. Sets SESSION, REPO, PANE (the agent's id).
-start_agent_fleet() {
+# Point tmux at a private server that teardown kills.
+e2e_server() {
   E2E_TMPDIR="$(mktemp -d /tmp/pf.XXXXXX)"
   export TMUX_TMPDIR="$E2E_TMPDIR"
   unset TMUX
+}
+
+# A private tmux server with a monitor pane and one agent pane in a git repo.
+# The agent's screen looks idle. Sets SESSION, REPO, PANE (the agent's id).
+start_agent_fleet() {
+  e2e_server
   SESSION="fleet-4343"
   REPO="$WORK/demo-repo"
   mkdir -p "$REPO"
@@ -218,9 +223,7 @@ start_agent_fleet() {
 }
 
 @test "y answers a waiting agent and p types a prompt into its pane" {
-  E2E_TMPDIR="$(mktemp -d /tmp/pf.XXXXXX)"
-  export TMUX_TMPDIR="$E2E_TMPDIR"
-  unset TMUX
+  e2e_server
   tmux new-session -d -s fleet-4444 -x 140 -y 40 "'$BIN/fleet-monitor' fleet-4444"
   tmux split-window -t fleet-4444:0 \
     "printf ' Do you want to proceed?\n Esc to cancel\n'; cat > '$WORK/typed.txt'"
@@ -257,4 +260,40 @@ start_agent_fleet() {
     sleep 0.1
   done
   grep -q '^run the tests$' "$WORK/typed.txt"
+}
+
+@test "a adds an agent to the running fleet from the monitor" {
+  e2e_server
+  mkdir -p "$WORK/stub"
+  printf '#!/bin/sh\ncat > "%s/joined.txt"\n' "$WORK" > "$WORK/stub/claude"
+  chmod +x "$WORK/stub/claude"
+  PATH="$WORK/stub:$PATH" tmux new-session -d -s fleet-4445 -x 140 -y 40 -c "$WORK" \
+    "'$BIN/fleet-monitor' fleet-4445"
+  tmux split-window -t fleet-4445:0 -c "$WORK" "sleep 60"
+  for _ in $(seq 1 100); do
+    tmux capture-pane -p -t fleet-4445:0.0 | grep -q 'a add' && break
+    sleep 0.1
+  done
+  # The launcher labels the monitor pane; `fleet add` looks for that label.
+  echo "Control Center" > "$XDG_STATE_HOME/panefleet/fleet-4445/names/0"
+
+  tmux send-keys -t fleet-4445:0.0 a
+  for _ in $(seq 1 50); do
+    tmux capture-pane -p -t fleet-4445:0.0 | grep -q 'Add an agent' && break
+    sleep 0.1
+  done
+  tmux send-keys -t fleet-4445:0.0 "Reviewer" Enter
+  for _ in $(seq 1 100); do
+    [ -s "$WORK/joined.txt" ] && break
+    sleep 0.1
+  done
+  grep -q 'joined a fleet' "$WORK/joined.txt"
+  [ "$(tmux list-panes -t fleet-4445:0 | wc -l | tr -d ' ')" = "3" ]
+  [ "$(cat "$XDG_STATE_HOME/panefleet/fleet-4445/names/2")" = "Reviewer" ]
+  # The monitor lists the new agent on its next frame.
+  for _ in $(seq 1 50); do
+    tmux capture-pane -p -t fleet-4445:0.0 | grep -q 'Reviewer' && break
+    sleep 0.1
+  done
+  tmux capture-pane -p -t fleet-4445:0.0 | grep -q 'Reviewer'
 }

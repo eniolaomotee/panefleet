@@ -622,7 +622,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · D digest · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · a add · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · D digest · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -695,6 +695,7 @@ view_help() {
   echo ""
   echo -e "  ${CYAN}1-9${NC}  zoom into an agent            ${CYAN}F2${NC}  return here from any agent"
   echo -e "  ${CYAN}f${NC}    focus an agent without zooming"
+  echo -e "  ${CYAN}a${NC}    add an agent to this fleet"
   echo ""
   echo -e "  ${CYAN}p${NC}    send a prompt to one agent or to all of them"
   echo -e "  ${CYAN}y${NC}    answer an agent that is waiting on a permission prompt"
@@ -762,6 +763,33 @@ view_prompt() {
       done
       flash "Prompt sent to $sent agent(s)"
     fi
+  fi
+  view_end
+}
+
+# Add one agent to this fleet through `fleet add`.
+view_add() {
+  local name="" out args
+  args=(add --session "$SESSION")
+  view_begin
+  echo -e "${BOLD}Add an agent${NC}"
+  echo ""
+  echo -e "${DIM}  It starts where the other agents work. In an isolated fleet it gets${NC}"
+  echo -e "${DIM}  its own worktree and branch.${NC}"
+  echo ""
+  echo -e "${DIM}  Press Enter for the default name, or type q to cancel.${NC}"
+  read -r -e -p "  Name [Agent-$((${#P_IDX[@]} + 1))]: " name
+  if [ "$name" = "q" ]; then
+    view_end
+    return
+  fi
+  if [ -n "$name" ]; then
+    args+=(--name "$name")
+  fi
+  if out=$("$BIN_DIR/fleet" "${args[@]}" 2>&1); then
+    flash "${GREEN}$(tail -n 1 <<< "$out")${NC}"
+  else
+    flash "${RED}$(head -n 1 <<< "$out")${NC}"
   fi
   view_end
 }
@@ -1266,6 +1294,9 @@ while true; do
       ;;
     p)
       view_prompt
+      ;;
+    a)
+      view_add
       ;;
     y)
       view_approve
