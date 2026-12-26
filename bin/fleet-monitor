@@ -161,7 +161,9 @@ resolve_queue_file() {
   local top common
   [ -z "$QUEUE_FILE" ] || return 0
   QUEUE_FILE="$STATE_DIR/tasks"
-  [ "${#P_PATH[@]}" -gt 0 ] && [ -d "${P_PATH[0]}" ] || return 0
+  if [ "${#P_PATH[@]}" -eq 0 ] || [ ! -d "${P_PATH[0]}" ]; then
+    return 0
+  fi
   top=$(git -C "${P_PATH[0]}" rev-parse --show-toplevel 2>/dev/null) || return 0
   common=$(cd "$top" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 0
   [ -d "$common" ] && QUEUE_FILE="$common/panefleet.tasks"
@@ -415,7 +417,9 @@ dispatch_queue() {
     idx="${P_IDX[$i]}"
     [ "${A_STATE[$i]}" = "idle" ] || continue
     [ "${P_ACTIVE[$i]}" != "1" ] || continue
-    [ -n "${A_IDLE[$i]}" ] && [ "${A_IDLE[$i]}" -ge "$QUEUE_IDLE_SECS" ] || continue
+    if [ -z "${A_IDLE[$i]}" ] || [ "${A_IDLE[$i]}" -lt "$QUEUE_IDLE_SECS" ]; then
+      continue
+    fi
     [ $((NOW - ${Q_SENT[$idx]:-0})) -ge 30 ] || continue
     task=$(fleet_queue_pop "$QUEUE_FILE") || return 0
     Q_SENT[idx]="$NOW"
