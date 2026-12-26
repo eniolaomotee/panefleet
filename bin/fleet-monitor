@@ -249,6 +249,7 @@ A_IDLE=()
 A_SID=()
 # Per agent, by pane index. Kept between ticks.
 PREV_STATE=()
+LAST_PANE_IDS=""
 U_SID=()
 U_AT=()
 U_MT=()
@@ -312,6 +313,15 @@ collect_agents() {
   N_WORKING=0
   N_WAITING=0
   sess=$(fleet_claude_sessions "$SESSION")
+
+  # What is remembered about each agent is kept by pane number. When an agent
+  # is added or removed the numbers move, so start that memory again instead
+  # of comparing one agent's state with another's.
+  if [ "${P_ID[*]}" != "$LAST_PANE_IDS" ]; then
+    LAST_PANE_IDS="${P_ID[*]}"
+    PREV_STATE=()
+    Q_SENT=()
+  fi
 
   for ((i = 0; i < ${#P_IDX[@]}; i++)); do
     idx="${P_IDX[$i]}"
@@ -622,7 +632,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · a add · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · D digest · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · a add · x remove · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · D digest · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -696,6 +706,7 @@ view_help() {
   echo -e "  ${CYAN}1-9${NC}  zoom into an agent            ${CYAN}F2${NC}  return here from any agent"
   echo -e "  ${CYAN}f${NC}    focus an agent without zooming"
   echo -e "  ${CYAN}a${NC}    add an agent to this fleet"
+  echo -e "  ${CYAN}x${NC}    remove an agent from this fleet"
   echo ""
   echo -e "  ${CYAN}p${NC}    send a prompt to one agent or to all of them"
   echo -e "  ${CYAN}y${NC}    answer an agent that is waiting on a permission prompt"
@@ -790,6 +801,45 @@ view_add() {
     flash "${GREEN}$(tail -n 1 <<< "$out")${NC}"
   else
     flash "${RED}$(head -n 1 <<< "$out")${NC}"
+  fi
+  view_end
+}
+
+# Remove one agent from this fleet through `fleet remove`, after a yes.
+view_remove() {
+  local i idx="" pos=0 answer="" out state=""
+  if [ "${#P_IDX[@]}" -le 1 ]; then
+    flash "That is the last agent. To end the fleet: tmux kill-session -t $SESSION"
+    return
+  fi
+  view_begin
+  echo -e "${BOLD}Remove an agent${NC}"
+  echo ""
+  idx=$(pick_agent)
+  if [ -n "$idx" ]; then
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+      if [ "${P_IDX[$i]}" = "$idx" ]; then
+        pos=$((i + 1))
+        state="${A_STATE[$i]}"
+      fi
+    done
+    echo ""
+    echo -e "  ${BOLD}$(agent_name "$idx" "$pos")${NC} is ${state:-idle}."
+    if [ "$state" = "working" ] || [ "$state" = "waiting" ]; then
+      echo -e "  ${YELLOW}It is in the middle of something, which will be cut off.${NC}"
+    fi
+    echo -e "${DIM}  Its pane closes. Files it changed, and its worktree if it has one, stay.${NC}"
+    echo ""
+    echo -ne "  Remove it? ${CYAN}y${NC} to remove, any other key to keep: "
+    read -r -n 1 answer
+    echo ""
+    if [ "$answer" = "y" ]; then
+      if out=$("$BIN_DIR/fleet" remove "$idx" --session "$SESSION" 2>&1); then
+        flash "${GREEN}$(head -n 1 <<< "$out")${NC}"
+      else
+        flash "${RED}$(head -n 1 <<< "$out")${NC}"
+      fi
+    fi
   fi
   view_end
 }
@@ -1297,6 +1347,9 @@ while true; do
       ;;
     a)
       view_add
+      ;;
+    x)
+      view_remove
       ;;
     y)
       view_approve

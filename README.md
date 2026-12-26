@@ -88,6 +88,7 @@ Inside the monitor:
 | `F2` | Return to the monitor from any agent |
 | `f` | Focus an agent without zooming |
 | `a` | Add an agent to this fleet |
+| `x` | Remove an agent from this fleet |
 | `p` | Send a prompt to one agent or all agents |
 | `y` | Answer an agent that is waiting on a permission prompt |
 | `t` | Task queue |
@@ -142,6 +143,17 @@ fleet add --feature "CSV export"
 ```
 
 The new agent gets a pane under the others, a name, a log and a briefing prompt, and the monitor lists it on its next redraw. It starts in the directory the fleet was launched on (`--repo` picks another). In a fleet launched with `--isolate`, or with `fleet add --isolate`, it gets its own worktree and branch like the rest. With more than one fleet running and a terminal outside all of them, `--session` is required.
+
+### Removing an agent
+
+Press `x` in the monitor, pick the agent and confirm with `y`, or run `fleet remove` with the agent's number or name:
+
+```bash
+fleet remove 3
+fleet remove Reviewer --session fleet-12345
+```
+
+The agent's pane closes, which stops whatever it was doing, so the monitor warns you when the agent is working or waiting on you. The other agents keep their names and logs, and the ones below it move up a number. Nothing on disk is deleted: files the agent changed stay, a worktree and branch made by `--isolate` are left in place, and its Claude session can be reopened with `claude --resume`. The last agent of a fleet cannot be removed; end the fleet with `tmux kill-session -t <session>` instead.
 
 ### Isolation
 

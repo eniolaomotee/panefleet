@@ -17,6 +17,7 @@ usage() {
 Usage: fleet                 interactive menu
        fleet [options]       launch without prompts
        fleet add [options]   add agents to a running fleet (fleet add --help)
+       fleet remove AGENT    remove an agent from a running fleet
 
 Options:
   -n, --agents N       Number of agents (default 1). In phase mode, per phase.
@@ -49,12 +50,13 @@ die() {
   exit 2
 }
 
-# `fleet add` works on a fleet that is already running.
-if [ "$1" = "add" ]; then
+# `fleet add` and `fleet remove` work on a fleet that is already running.
+if [ "$1" = "add" ] || [ "$1" = "remove" ]; then
+  SUBCOMMAND="$1"
   shift
   # shellcheck source=../lib/add.sh
   . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/add.sh"
-  fleet_add_main "$@"
+  "fleet_${SUBCOMMAND}_main" "$@"
   exit $?
 fi
 

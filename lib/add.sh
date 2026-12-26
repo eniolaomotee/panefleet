@@ -1,6 +1,6 @@
 #!/bin/bash
-# `fleet add`: put more agents into a fleet that is already running.
-# Sourced by bin/fleet, after lib/state.sh.
+# `fleet add` and `fleet remove`: change the agents of a fleet that is
+# already running. Sourced by bin/fleet, after lib/state.sh.
 #
 # A new agent gets what the launcher gives the first ones: a pane on the
 # right, a name file, a log, and a briefing prompt. In a fleet launched with
@@ -253,4 +253,157 @@ Awaiting user instruction."
     idx=$(fleet_add_agent "$session" "$name" "$workdir" "$prompt") || exit 1
     echo "Added $(cat "$state/names/$idx") as agent $idx in $session"
   done
+}
+
+# ── fleet remove ──
+
+fleet_remove_usage() {
+  cat <<'USAGE'
+Usage: fleet remove AGENT [options]    remove an agent from a running fleet
+
+AGENT is the agent's number as the monitor shows it, or its exact name.
+
+Options:
+  -s, --session NAME   Fleet to remove from. Default: the fleet this terminal
+                       is in, or the only fleet running.
+  -h, --help           Show this help
+
+The agent's pane is closed, which stops whatever it was doing. Its files stay:
+a worktree and branch made by --isolate are left in place, and its Claude
+session can be picked up again with `claude --resume`.
+
+Examples:
+  fleet remove 3
+  fleet remove Reviewer --session fleet-12345
+USAGE
+}
+
+fleet_remove_die() {
+  echo "fleet remove: $1" >&2
+  echo "Try 'fleet remove --help'." >&2
+  exit 2
+}
+
+# Close one agent's pane and keep the fleet's records lined up.
+#   $1 session  $2 the agent's pane index
+# Pane labels and logs are keyed by pane index, and tmux renumbers the panes
+# after the one that closes, so the files of every later agent move down one.
+fleet_remove_agent() {
+  local session="$1" idx="$2"
+  local state last mon_w zoomed active target k
+  state=$(fleet_state_dir "$session") || return 1
+
+  zoomed=$(tmux display-message -p -t "$session:0" '#{window_zoomed_flag}' 2>/dev/null)
+  active=$(tmux display-message -p -t "$session:0" '#{pane_id}' 2>/dev/null)
+  if [ "$zoomed" = "1" ]; then
+    tmux resize-pane -Z -t "$session:0"
+  fi
+  mon_w=$(tmux display-message -p -t "$session:0.0" '#{pane_width}' 2>/dev/null)
+  last=$(tmux list-panes -t "$session:0" -F '#{pane_index}' 2>/dev/null | tail -n 1)
+  target=$(tmux display-message -p -t "$session:0.$idx" '#{pane_id}' 2>/dev/null)
+  if [ -z "$target" ] || [ -z "$last" ]; then
+    echo "fleet remove: cannot read the panes of $session" >&2
+    return 1
+  fi
+
+  # Stop logging first, so nothing writes to the log while it is replaced.
+  tmux pipe-pane -t "$target" 2>/dev/null
+  if ! tmux kill-pane -t "$target" 2>/dev/null; then
+    echo "fleet remove: could not close pane $idx of $session" >&2
+    return 1
+  fi
+
+  rm -f -- "$state/names/$idx" "$state/agent-$idx.log" "$state/prompt-$idx.txt"
+  # A log that is still being written keeps working after the rename: the
+  # writer holds the file open, not its name.
+  for ((k = idx + 1; k <= last; k++)); do
+    [ -f "$state/names/$k" ] && mv -f -- "$state/names/$k" "$state/names/$((k - 1))"
+    [ -f "$state/agent-$k.log" ] && mv -f -- "$state/agent-$k.log" "$state/agent-$((k - 1)).log"
+  done
+
+  tmux select-layout -t "$session:0" main-vertical >/dev/null 2>&1
+  tmux resize-pane -t "$session:0.0" -x "$mon_w" 2>/dev/null
+  if [ "$active" = "$target" ]; then
+    # The pane being looked at is gone: go back to the monitor.
+    tmux select-pane -t "$session:0.0" 2>/dev/null
+  elif [ "$zoomed" = "1" ]; then
+    tmux resize-pane -Z -t "$active" 2>/dev/null
+  fi
+  return 0
+}
+
+fleet_remove_main() {
+  local session="" agent="" state idx="" last name k path top branch
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h | --help)
+        fleet_remove_usage
+        exit 0
+        ;;
+      -s | --session)
+        [ "$#" -ge 2 ] || fleet_remove_die "option $1 needs a value"
+        session="$2"
+        shift 2
+        ;;
+      -?*)
+        fleet_remove_die "unknown option: $1"
+        ;;
+      *)
+        [ -z "$agent" ] || fleet_remove_die "name one agent at a time"
+        agent="$1"
+        shift
+        ;;
+    esac
+  done
+
+  command -v tmux >/dev/null 2>&1 || fleet_remove_die "tmux is not installed"
+  [ -n "$agent" ] || fleet_remove_die "say which agent: its number or its name"
+
+  if [ -z "$session" ]; then
+    session=$(fleet_add_default_session 2>/dev/null) \
+      || fleet_remove_die "no single fleet to pick, name one with --session: $(fleet_running_sessions | tr '\n' ' ')"
+  fi
+  fleet_valid_session "$session" || fleet_remove_die "not a fleet session name: $session"
+  tmux has-session -t "=$session" 2>/dev/null || fleet_remove_die "no such tmux session: $session"
+  state=$(fleet_state_dir "$session") || exit 2
+  [ -f "$state/names/0" ] || fleet_remove_die "$session is not a fleet"
+
+  last=$(tmux list-panes -t "$session:0" -F '#{pane_index}' 2>/dev/null | tail -n 1)
+  [ -n "$last" ] || fleet_remove_die "cannot read the panes of $session"
+
+  # A number is the agent's pane index. Anything else is matched against the
+  # agent names, and must match exactly one.
+  if [[ "$agent" =~ ^[0-9]+$ ]]; then
+    idx="$agent"
+  else
+    for ((k = 1; k <= last; k++)); do
+      if [ "$(cat "$state/names/$k" 2>/dev/null)" = "$agent" ]; then
+        [ -z "$idx" ] || fleet_remove_die "more than one agent is named $agent, use its number"
+        idx="$k"
+      fi
+    done
+    [ -n "$idx" ] || fleet_remove_die "no agent named $agent in $session"
+  fi
+  if [ "$idx" -lt 1 ] || [ "$idx" -gt "$last" ]; then
+    fleet_remove_die "no agent $idx in $session (it has $last)"
+  fi
+  if [ "$last" -eq 1 ]; then
+    fleet_remove_die "that is the fleet's last agent. To end the fleet: tmux kill-session -t $session"
+  fi
+
+  name=$(cat "$state/names/$idx" 2>/dev/null)
+  path=$(tmux display-message -p -t "$session:0.$idx" '#{pane_current_path}' 2>/dev/null)
+
+  fleet_remove_agent "$session" "$idx" || exit 1
+  echo "Removed ${name:-agent $idx} from $session"
+
+  # Say where its work is when it had a worktree of its own.
+  if [ -n "$path" ] && [ -d "$path" ]; then
+    top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null)
+    branch=$(git -C "$path" branch --show-current 2>/dev/null)
+    if [ -n "$top" ] && [ -f "$top/.git" ]; then
+      echo "Its worktree is kept: $top${branch:+ on branch $branch}"
+    fi
+  fi
 }

@@ -297,3 +297,50 @@ start_agent_fleet() {
   done
   tmux capture-pane -p -t fleet-4445:0.0 | grep -q 'Reviewer'
 }
+
+# Press x in the monitor, pick agent 1 and wait for the confirmation question.
+ask_to_remove_first() {
+  tmux send-keys -t fleet-4446:0.0 x
+  for _ in $(seq 1 50); do
+    tmux capture-pane -p -t fleet-4446:0.0 | grep -q 'Agent number' && break
+    sleep 0.1
+  done
+  tmux send-keys -t fleet-4446:0.0 1
+  for _ in $(seq 1 50); do
+    tmux capture-pane -p -t fleet-4446:0.0 | grep -q 'Remove it?' && break
+    sleep 0.1
+  done
+  tmux capture-pane -p -t fleet-4446:0.0 | grep -q 'Remove it?'
+}
+
+@test "x removes an agent from the monitor only after a yes" {
+  e2e_server
+  tmux new-session -d -s fleet-4446 -x 140 -y 40 -c "$WORK" "'$BIN/fleet-monitor' fleet-4446"
+  tmux split-window -t fleet-4446:0 -c "$WORK" "sleep 60"
+  tmux split-window -t fleet-4446:0 -c "$WORK" "sleep 61"
+  for _ in $(seq 1 100); do
+    tmux capture-pane -p -t fleet-4446:0.0 | grep -q 'x remove' && break
+    sleep 0.1
+  done
+  NAMES="$XDG_STATE_HOME/panefleet/fleet-4446/names"
+  echo "Control Center" > "$NAMES/0"
+  echo "First" > "$NAMES/1"
+  echo "Second" > "$NAMES/2"
+
+  # Any key but y keeps the agent.
+  ask_to_remove_first
+  tmux send-keys -t fleet-4446:0.0 n
+  sleep 1
+  [ "$(tmux list-panes -t fleet-4446:0 | wc -l | tr -d ' ')" = "3" ]
+
+  ask_to_remove_first
+  tmux send-keys -t fleet-4446:0.0 y
+  for _ in $(seq 1 50); do
+    [ "$(tmux list-panes -t fleet-4446:0 | wc -l | tr -d ' ')" = "2" ] && break
+    sleep 0.1
+  done
+  [ "$(tmux list-panes -t fleet-4446:0 | wc -l | tr -d ' ')" = "2" ]
+  [ "$(cat "$NAMES/1")" = "Second" ]
+  # The agent that is left is the one that was second.
+  tmux list-panes -t fleet-4446:0 -F '#{pane_start_command}' | grep -q 'sleep 61'
+}
