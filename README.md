@@ -13,7 +13,9 @@ A tmux control center for running several Claude Code agents side by side. One p
 - **Prompt and approve from the monitor.** Press `p` to send a prompt to one agent or all of them, and `y` to answer a permission prompt after seeing what is being asked.
 - **Task queue.** Press `t` to keep a list of tasks, hand the next one to an agent, or let idle agents take them on their own.
 - **One worktree per agent.** `fleet --isolate` gives every agent its own git worktree and branch, so they never overwrite each other's edits.
+- **Pull request and CI status.** Each repo line shows its branch's pull request, whether checks pass, and the review state. `o` opens it in the browser.
 - **Token counts.** Each agent shows how much context it is carrying and how much it has written.
+- **Session digest.** `D` writes a markdown summary of what every agent was asked and did, with commits and pull requests.
 - **File conflict detection.** Press `s` in the monitor to list changed and new files per agent, with a warning for files modified by more than one agent.
 - **Launcher.** `fleet` asks how many agents you want and what they should work on, then builds a tmux session with the monitor on the left and agents stacked on the right.
 - **Phase mode.** Pick a markdown plan, select its `### Phase` sections, and each agent starts with that phase as its prompt.
@@ -31,7 +33,8 @@ TODO: an honest comparison with subagents, background agents and worktrees in Cl
 - bash, git and tmux 3.0 or newer
 - [fzf](https://github.com/junegunn/fzf) and [bat](https://github.com/sharkdp/bat)
 - [Claude Code](https://claude.com/claude-code) available as `claude`
-- `jq` for the verify hook, readable agent logs and token counts
+- `jq` for the verify hook, readable agent logs, token counts, pull request status and the digest
+- [GitHub CLI](https://cli.github.com) (`gh`), optional, for pull request status
 
 ## Setup
 
@@ -84,6 +87,8 @@ Inside the monitor:
 | `1` to `9` | Zoom into an agent |
 | `F2` | Return to the monitor from any agent |
 | `f` | Focus an agent without zooming |
+| `a` | Add an agent to this fleet |
+| `x` | Remove an agent from this fleet |
 | `p` | Send a prompt to one agent or all agents |
 | `y` | Answer an agent that is waiting on a permission prompt |
 | `t` | Task queue |
@@ -91,6 +96,8 @@ Inside the monitor:
 | `d` | Diff of an agent's work tree against `HEAD` |
 | `s` | File status and conflicts |
 | `l` | View an agent's log |
+| `o` | Open a repo's pull request in the browser |
+| `D` | Write and show a session digest |
 | `n` | Toggle desktop alerts |
 | `m` | Toggle mouse mode |
 | `r` | Refresh now |
@@ -124,6 +131,30 @@ The file is `panefleet.tasks` inside the repo's git directory, so it is not trac
 
 A task is typed into the agent as a prompt. If you had a half-typed prompt in that agent's input box, the task is added to it, which is why auto mode waits for the agent to be quiet and skips your current pane.
 
+### Adding an agent to a running fleet
+
+A fleet does not have to keep the size it was launched with. Press `a` in the monitor, or run `fleet add` from any terminal:
+
+```bash
+fleet add                       # one more agent in the fleet you are in, or the only one running
+fleet add --name Reviewer       # with a name
+fleet add --agents 2 --session fleet-12345
+fleet add --feature "CSV export"
+```
+
+The new agent gets a pane under the others, a name, a log and a briefing prompt, and the monitor lists it on its next redraw. It starts in the directory the fleet was launched on (`--repo` picks another). In a fleet launched with `--isolate`, or with `fleet add --isolate`, it gets its own worktree and branch like the rest. With more than one fleet running and a terminal outside all of them, `--session` is required.
+
+### Removing an agent
+
+Press `x` in the monitor, pick the agent and confirm with `y`, or run `fleet remove` with the agent's number or name:
+
+```bash
+fleet remove 3
+fleet remove Reviewer --session fleet-12345
+```
+
+The agent's pane closes, which stops whatever it was doing, so the monitor warns you when the agent is working or waiting on you. The other agents keep their names and logs, and the ones below it move up a number. Nothing on disk is deleted: files the agent changed stay, a worktree and branch made by `--isolate` are left in place, and its Claude session can be reopened with `claude --resume`. The last agent of a fleet cannot be removed; end the fleet with `tmux kill-session -t <session>` instead.
+
 ### Isolation
 
 Without `--isolate`, all agents edit the same checkout. With it, agent N works in `../wt-<repo>-<id>-N` on a new branch `fleet-<id>-N` cut from the current `HEAD`. The monitor then shows one repo section per agent, and `s` warns about any file changed in more than one worktree, which is a merge conflict in the making.
@@ -135,9 +166,17 @@ git worktree remove ../wt-myrepo-12345-1
 git branch -d fleet-12345-1
 ```
 
+### Pull requests
+
+If the [GitHub CLI](https://cli.github.com) and `jq` are installed, the monitor looks up the pull request for each repo's current branch about once a minute, in the background, and shows it on the repo line: `PR #37 ✓ checks approved`. Set `FLEET_PR=0` to turn the lookups off.
+
 ### Token counts
 
 `ctx` is the size of the agent's latest request, a measure of how full its context is. `out` is the total it has written. Both come from Claude Code's transcript. The monitor shows counts, not prices.
+
+### Session digest
+
+`D` writes a markdown digest to `${XDG_DATA_HOME:-~/.local/share}/panefleet/digests/` and opens it: commits made since the fleet started, uncommitted changes, and for each agent what it was asked, how many tool calls it made, the pull requests it opened and its last message. No model is called to write it.
 
 Set `FLEET_REFRESH` to a whole number of seconds to change the redraw interval. While you are zoomed into an agent the monitor skips drawing but keeps watching the agents, so alerts and the task queue still work. `fleet-monitor <session> --once` prints a single frame and exits, which is handy in scripts.
 
@@ -204,7 +243,7 @@ State is removed when the session ends. Anything left behind by a crash is clear
 
 - **tmux key bindings are server-wide.** The monitor binds `F2`, the mouse wheel and drag-to-copy in the root table, which affects your other tmux sessions until the server restarts.
 - **Agent state is a screen reading.** Working, waiting and idle are detected from text Claude Code prints. A change to its interface can make an agent show as idle until the patterns in `lib/dashboard.sh` are updated. Other programs in a pane always show as idle.
-- **Several features depend on Claude Code's files.** Busy and idle status, readable logs and token counts find an agent's session and transcript through `~/.claude/sessions` and `~/.claude/projects`, which are not a documented interface. If their layout changes, status falls back to reading the screen, logs fall back to the raw pane log, and token counts disappear.
+- **Several features depend on Claude Code's files.** Busy and idle status, readable logs, token counts and the digest find an agent's session and transcript through `~/.claude/sessions` and `~/.claude/projects`, which are not a documented interface. If their layout changes, status falls back to reading the screen, logs fall back to the raw pane log, and token counts and digest details disappear.
 - **Prompts are typed, not delivered.** `p`, `y` and the task queue send keystrokes to the agent's pane. They assume the agent is at its input box or prompt.
 - **No config file.** The launcher takes flags, but there is no way yet to save defaults.
 - **The key bindings stay registered until the tmux server restarts.** They only act inside fleet sessions (see [Key bindings and your other tmux sessions](#key-bindings-and-your-other-tmux-sessions)), but `tmux list-keys` will still show the wrappers after a fleet ends.

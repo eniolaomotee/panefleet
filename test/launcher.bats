@@ -272,3 +272,167 @@ CASES
   [[ "$output" == *"cannot be combined"* ]]
   [ ! -d "$BASE" ]
 }
+
+# Wait until this many agent stand-ins have run.
+wait_agents() {
+  for _ in $(seq 1 100); do
+    [ "$(find "$OUT" -name 'prompt-*.txt' | wc -l | tr -d ' ')" -ge "$1" ] && return 0
+    sleep 0.1
+  done
+  echo "only $(find "$OUT" -name 'prompt-*.txt' | wc -l) of $1 agents started"
+  return 1
+}
+
+@test "add: a new agent joins the running fleet with a name, a log and a prompt" {
+  need_tmux
+  launch 2 --agents 2
+  WIDTH=$(tmux display-message -p -t "$SESSION:0.0" '#{pane_width}')
+
+  PATH="$SAFE_PATH" run "$BIN/fleet" add
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [[ "$output" == *"Added Agent-3 as agent 3 in $SESSION"* ]]
+  wait_agents 3
+
+  [ "$(tmux list-panes -t "$SESSION:0" | wc -l | tr -d ' ')" = "4" ]
+  [ "$(cat "$BASE/$SESSION/names/3")" = "Agent-3" ]
+  [ -f "$BASE/$SESSION/agent-3.log" ]
+  # The monitor pane keeps its width.
+  [ "$(tmux display-message -p -t "$SESSION:0.0" '#{pane_width}')" = "$WIDTH" ]
+  # The new agent was briefed and started in the fleet's directory.
+  grep -lq 'joined a fleet' "$OUT"/prompt-*.txt
+  [ "$(cat "$OUT"/cwd-*.txt | sort -u | wc -l | tr -d ' ')" = "1" ]
+}
+
+@test "add: --name, --agents and --feature" {
+  need_tmux
+  launch 1 --agents 1
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --session "$SESSION" --name Reviewer --feature "CSV export"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(cat "$BASE/$SESSION/names/2")" = "Reviewer" ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --agents 2
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wait_agents 4
+  [ "$(tmux list-panes -t "$SESSION:0" | wc -l | tr -d ' ')" = "5" ]
+  [ "$(cat "$BASE/$SESSION/names/4")" = "Agent-4" ]
+  grep -lq 'CSV export' "$OUT"/prompt-*.txt
+}
+
+@test "add: in an isolated fleet the new agent gets its own worktree and branch" {
+  need_tmux
+  git init -q -b main
+  git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  launch 2 --agents 2 --isolate
+  ID="${SESSION#fleet-}"
+  PATH="$SAFE_PATH" run "$BIN/fleet" add
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wait_agents 3
+  TREE="$WORK/wt-project-$ID-3"
+  [ -d "$TREE" ]
+  [ "$(git -C "$TREE" branch --show-current)" = "fleet-$ID-3" ]
+  [ "$(cat "$OUT"/cwd-*.txt | sort -u | wc -l | tr -d ' ')" = "3" ]
+}
+
+@test "add: refused with no fleet, a bad session, or a bad option" {
+  need_tmux
+  PATH="$SAFE_PATH" run "$BIN/fleet" add
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no fleet is running"* ]]
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --session nope
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --agents 2 --name Two
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --bogus
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage: fleet add"* ]]
+}
+
+@test "add: with two fleets running, --session is required" {
+  need_tmux
+  launch 1 --agents 1
+  FIRST="$SESSION"
+  launch 2 --agents 1
+  PATH="$SAFE_PATH" run "$BIN/fleet" add
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--session"* ]]
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --session "$FIRST"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(tmux list-panes -t "$FIRST:0" | wc -l | tr -d ' ')" = "3" ]
+}
+
+@test "remove: the agent's pane closes and later agents keep their names and logs" {
+  need_tmux
+  launch 3 --agents 3
+  PATH="$SAFE_PATH" run "$BIN/fleet" add --name Reviewer
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  wait_agents 4
+  WIDTH=$(tmux display-message -p -t "$SESSION:0.0" '#{pane_width}')
+  LAST_PANE=$(tmux display-message -p -t "$SESSION:0.4" '#{pane_id}')
+  echo "from agent three" >> "$BASE/$SESSION/agent-3.log"
+
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 2
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [[ "$output" == *"Removed Agent-2 from $SESSION"* ]]
+
+  # Monitor plus three agents, and the monitor keeps its width.
+  [ "$(tmux list-panes -t "$SESSION:0" | wc -l | tr -d ' ')" = "4" ]
+  [ "$(tmux display-message -p -t "$SESSION:0.0" '#{pane_width}')" = "$WIDTH" ]
+  # Names and logs moved down with their panes.
+  [ "$(cat "$BASE/$SESSION/names/1")" = "Agent-1" ]
+  [ "$(cat "$BASE/$SESSION/names/2")" = "Agent-3" ]
+  [ "$(cat "$BASE/$SESSION/names/3")" = "Reviewer" ]
+  [ ! -e "$BASE/$SESSION/names/4" ]
+  grep -q 'from agent three' "$BASE/$SESSION/agent-2.log"
+  [ ! -e "$BASE/$SESSION/agent-4.log" ]
+  [ "$(tmux display-message -p -t "$SESSION:0.3" '#{pane_id}')" = "$LAST_PANE" ]
+
+  # By name.
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove Reviewer --session "$SESSION"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(tmux list-panes -t "$SESSION:0" | wc -l | tr -d ' ')" = "3" ]
+  [ ! -e "$BASE/$SESSION/names/3" ]
+}
+
+@test "remove: an isolated agent's worktree and branch are kept" {
+  need_tmux
+  git init -q -b main
+  git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  launch 2 --agents 2 --isolate
+  ID="${SESSION#fleet-}"
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 2
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [[ "$output" == *"Its worktree is kept"* ]]
+  [[ "$output" == *"fleet-$ID-2"* ]]
+  [ -d "$WORK/wt-project-$ID-2" ]
+  git rev-parse --verify -q "refs/heads/fleet-$ID-2"
+
+  # An agent added afterwards does not reuse the kept worktree's number.
+  PATH="$SAFE_PATH" run "$BIN/fleet" add
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -d "$WORK/wt-project-$ID-3" ]
+}
+
+@test "remove: refused for the last agent, an unknown agent, or the monitor pane" {
+  need_tmux
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 1
+  [ "$status" -eq 2 ]
+  launch 2 --agents 2
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 0
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 7
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove Nobody
+  [ "$status" -eq 2 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove --help
+  [ "$status" -eq 0 ]
+  [ "$(tmux list-panes -t "$SESSION:0" | wc -l | tr -d ' ')" = "3" ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 1
+  [ "$status" -eq 0 ]
+  PATH="$SAFE_PATH" run "$BIN/fleet" remove 1
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"last agent"* ]]
+  [ "$(tmux list-panes -t "$SESSION:0" | wc -l | tr -d ' ')" = "2" ]
+}

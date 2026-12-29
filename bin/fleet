@@ -16,6 +16,8 @@ usage() {
   cat <<'USAGE'
 Usage: fleet                 interactive menu
        fleet [options]       launch without prompts
+       fleet add [options]   add agents to a running fleet (fleet add --help)
+       fleet remove AGENT    remove an agent from a running fleet
 
 Options:
   -n, --agents N       Number of agents (default 1). In phase mode, per phase.
@@ -47,6 +49,16 @@ die() {
   echo "Try 'fleet --help'." >&2
   exit 2
 }
+
+# `fleet add` and `fleet remove` work on a fleet that is already running.
+if [ "$1" = "add" ] || [ "$1" = "remove" ]; then
+  SUBCOMMAND="$1"
+  shift
+  # shellcheck source=../lib/add.sh
+  . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/add.sh"
+  "fleet_${SUBCOMMAND}_main" "$@"
+  exit $?
+fi
 
 # -------------------------------
 # Options
@@ -512,6 +524,8 @@ fi
 # -------------------------------
 
 TOTAL_AGENTS=${#AGENT_NAMES[@]}
+# Where the agents work, before isolation moves each one into its own tree.
+REPO_ORIGIN="$REPO_PATH"
 
 if [ "$TOTAL_AGENTS" -eq 0 ]; then
   echo "No agents to launch."
@@ -583,6 +597,11 @@ tmux resize-pane -t "$FLEET_SESSION:0.0" -x 45%
 NAME_DIR="$STATE_DIR/names"
 echo "Control Center" > "$NAME_DIR/0"
 echo "$FLEET_NAME" > "$STATE_DIR/name"
+# Read by `fleet add`, so agents added later start where these ones did.
+(cd "$REPO_ORIGIN" 2>/dev/null && pwd) > "$STATE_DIR/repo"
+if [ "$ISOLATE" = 1 ]; then
+  echo 1 > "$STATE_DIR/isolate"
+fi
 
 # Label and launch commands in each agent pane
 for ((i=0;i<TOTAL_AGENTS;i++)); do

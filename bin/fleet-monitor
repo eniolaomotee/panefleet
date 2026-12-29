@@ -14,6 +14,7 @@
 #   FLEET_NOTIFY      0 starts with desktop alerts off
 #   FLEET_NOTIFY_CMD  program run for each alert instead of a desktop
 #                     notification, with the title and body as arguments
+#   FLEET_PR          0 turns off pull request lookups through gh
 #   FLEET_TASKS       task queue file (default: panefleet.tasks in the repo's
 #                     git directory, so it is shared by fleets on that repo)
 
@@ -40,6 +41,8 @@ fi
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/notify.sh"
 # shellcheck source=../lib/queue.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/queue.sh"
+# shellcheck source=../lib/pr.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/pr.sh"
 
 STATE_DIR=$(fleet_state_init "$SESSION") || exit 1
 
@@ -47,6 +50,13 @@ REFRESH="${FLEET_REFRESH:-2}"
 [[ "$REFRESH" =~ ^[1-9][0-9]*$ ]] || REFRESH=2
 # Git is slower than reading panes, so repo data is refreshed less often.
 GIT_MAX_AGE=6
+# Pull request status needs a network call, so it is fetched in the background
+# and reused for a minute.
+PR_MAX_AGE=60
+PR_ON=1
+if [ "${FLEET_PR:-1}" = "0" ] || ! command -v gh >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  PR_ON=0
+fi
 # Token counts are re-read from the transcript at most this often.
 USAGE_MAX_AGE=20
 # An agent must have been quiet this long before the queue hands it a task.
@@ -153,7 +163,30 @@ REPO_TOP=()
 REPO_SUM=()
 REPO_FILES=()
 REPO_GRAPH=()
+REPO_PR=()
 GIT_AT=0
+
+# Start a background lookup of a repo's pull request unless a recent answer
+# or a lookup in flight already exists. The answer lands in the given file.
+refresh_pr() {
+  local top="$1" file="$2" lock="$2.lock" mtime
+  if [ "$PR_ON" != 1 ] || [ "$ONCE" != 0 ]; then
+    return 0
+  fi
+  mtime=$(fleet_mtime "$file")
+  if [ -n "$mtime" ] && [ $((NOW - mtime)) -lt "$PR_MAX_AGE" ]; then
+    return 0
+  fi
+  mtime=$(fleet_mtime "$lock")
+  if [ -n "$mtime" ] && [ $((NOW - mtime)) -lt 120 ]; then
+    return 0
+  fi
+  : > "$lock"
+  (
+    fleet_pr_fetch "$top" > "$file.tmp" && mv "$file.tmp" "$file"
+    rm -f "$lock"
+  ) >/dev/null 2>&1 &
+}
 
 # The queue file lives in the repo's git directory unless FLEET_TASKS says
 # otherwise, so tasks outlive a single fleet. Falls back to the state dir.
@@ -176,7 +209,9 @@ refresh_git() {
   REPO_SUM=()
   REPO_FILES=()
   REPO_GRAPH=()
-    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+  REPO_PR=()
+  (umask 077 && mkdir -p "$STATE_DIR/pr")
+  for ((i = 0; i < ${#P_IDX[@]}; i++)); do
     path="${P_PATH[$i]}"
     [ -d "$path" ] || continue
     top=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null) || continue
@@ -192,6 +227,8 @@ refresh_git() {
     REPO_SUM+=("$(fleet_git_summary "$top")")
     REPO_FILES+=("$(git -C "$top" status --short 2>/dev/null)")
     REPO_GRAPH+=("$(fleet_git_graph "$top" 60)")
+    REPO_PR+=("$STATE_DIR/pr/$(cksum <<< "$top" | cut -d' ' -f1)")
+    refresh_pr "$top" "${REPO_PR[$((${#REPO_PR[@]} - 1))]}"
   done
   GIT_AT="$NOW"
 }
@@ -212,6 +249,7 @@ A_IDLE=()
 A_SID=()
 # Per agent, by pane index. Kept between ticks.
 PREV_STATE=()
+LAST_PANE_IDS=""
 U_SID=()
 U_AT=()
 U_MT=()
@@ -275,6 +313,15 @@ collect_agents() {
   N_WORKING=0
   N_WAITING=0
   sess=$(fleet_claude_sessions "$SESSION")
+
+  # What is remembered about each agent is kept by pane number. When an agent
+  # is added or removed the numbers move, so start that memory again instead
+  # of comparing one agent's state with another's.
+  if [ "${P_ID[*]}" != "$LAST_PANE_IDS" ]; then
+    LAST_PANE_IDS="${P_ID[*]}"
+    PREV_STATE=()
+    Q_SENT=()
+  fi
 
   for ((i = 0; i < ${#P_IDX[@]}; i++)); do
     idx="${P_IDX[$i]}"
@@ -431,6 +478,35 @@ dispatch_queue() {
   done
 }
 
+# Describe a repo's pull request from its cached status line. Result in PR_BITS.
+PR_BITS=""
+pr_bits() {
+  local file="$1" num="" st="" checks="" review="" url=""
+  PR_BITS=""
+  if [ -z "$file" ] || [ ! -f "$file" ]; then
+    return 0
+  fi
+  read -r num st checks review url < "$file"
+  [[ "$num" =~ ^[0-9]+$ ]] || return 0
+  PR_BITS="  ${BOLD}PR #$num${NC}"
+  case "$st" in
+    MERGED) PR_BITS="$PR_BITS ${DIM}merged${NC}" && return 0 ;;
+    CLOSED) PR_BITS="$PR_BITS ${DIM}closed${NC}" && return 0 ;;
+    DRAFT) PR_BITS="$PR_BITS ${DIM}draft${NC}" ;;
+  esac
+  case "$checks" in
+    pass) PR_BITS="$PR_BITS ${GREEN}✓ checks${NC}" ;;
+    fail) PR_BITS="$PR_BITS ${RED}✗ checks${NC}" ;;
+    running) PR_BITS="$PR_BITS ${YELLOW}… checks${NC}" ;;
+  esac
+  case "$review" in
+    APPROVED) PR_BITS="$PR_BITS ${GREEN}approved${NC}" ;;
+    CHANGES_REQUESTED) PR_BITS="$PR_BITS ${RED}changes requested${NC}" ;;
+    REVIEW_REQUIRED) PR_BITS="$PR_BITS ${DIM}review needed${NC}" ;;
+  esac
+  : "$url"
+}
+
 put_repo() {
   local r="$1" budget="$2"
   local top="${REPO_TOP[$r]}" files="${REPO_FILES[$r]}" graph="${REPO_GRAPH[$r]}"
@@ -444,6 +520,8 @@ put_repo() {
   [ -z "$bits" ] && bits=" ${DIM}clean${NC}"
   [ "${ahead:-0}" -gt 0 ] && bits="$bits ${DIM}↑${ahead}${NC}"
   [ "${behind:-0}" -gt 0 ] && bits="$bits ${DIM}↓${behind}${NC}"
+  pr_bits "${REPO_PR[$r]}"
+  bits="$bits$PR_BITS"
   put "${DIM}━━${NC} ${BOLD}${top##*/}${NC}  ${CYAN}${branch:-?}${NC} $bits"
   budget=$((budget - 1))
 
@@ -554,7 +632,7 @@ draw() {
   else
     put ""
   fi
-  clip "1-9 zoom · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · ? help" "$((MON_W - 2))"
+  clip "1-9 zoom · a add · x remove · p prompt · y approve · t tasks · g graph · d diff · s files · l logs · o PR · D digest · ? help" "$((MON_W - 2))"
   put " ${DIM}${CLIP}${NC}"
 
   if [ -t 1 ]; then
@@ -627,6 +705,8 @@ view_help() {
   echo ""
   echo -e "  ${CYAN}1-9${NC}  zoom into an agent            ${CYAN}F2${NC}  return here from any agent"
   echo -e "  ${CYAN}f${NC}    focus an agent without zooming"
+  echo -e "  ${CYAN}a${NC}    add an agent to this fleet"
+  echo -e "  ${CYAN}x${NC}    remove an agent from this fleet"
   echo ""
   echo -e "  ${CYAN}p${NC}    send a prompt to one agent or to all of them"
   echo -e "  ${CYAN}y${NC}    answer an agent that is waiting on a permission prompt"
@@ -636,6 +716,8 @@ view_help() {
   echo -e "  ${CYAN}d${NC}    diff of an agent's work tree against HEAD"
   echo -e "  ${CYAN}s${NC}    changed files per agent, with overlap warnings"
   echo -e "  ${CYAN}l${NC}    what an agent was asked, what it said and what it ran"
+  echo -e "  ${CYAN}o${NC}    open a repo's pull request in the browser"
+  echo -e "  ${CYAN}D${NC}    write a digest of the session: asks, commits, pull requests"
   echo ""
   echo -e "  ${CYAN}n${NC}    toggle desktop alerts       ${CYAN}m${NC}  toggle mouse       ${CYAN}r${NC}  refresh now"
   echo ""
@@ -691,6 +773,72 @@ view_prompt() {
         send_prompt "$i" "$text" && sent=$((sent + 1))
       done
       flash "Prompt sent to $sent agent(s)"
+    fi
+  fi
+  view_end
+}
+
+# Add one agent to this fleet through `fleet add`.
+view_add() {
+  local name="" out args
+  args=(add --session "$SESSION")
+  view_begin
+  echo -e "${BOLD}Add an agent${NC}"
+  echo ""
+  echo -e "${DIM}  It starts where the other agents work. In an isolated fleet it gets${NC}"
+  echo -e "${DIM}  its own worktree and branch.${NC}"
+  echo ""
+  echo -e "${DIM}  Press Enter for the default name, or type q to cancel.${NC}"
+  read -r -e -p "  Name [Agent-$((${#P_IDX[@]} + 1))]: " name
+  if [ "$name" = "q" ]; then
+    view_end
+    return
+  fi
+  if [ -n "$name" ]; then
+    args+=(--name "$name")
+  fi
+  if out=$("$BIN_DIR/fleet" "${args[@]}" 2>&1); then
+    flash "${GREEN}$(tail -n 1 <<< "$out")${NC}"
+  else
+    flash "${RED}$(head -n 1 <<< "$out")${NC}"
+  fi
+  view_end
+}
+
+# Remove one agent from this fleet through `fleet remove`, after a yes.
+view_remove() {
+  local i idx="" pos=0 answer="" out state=""
+  if [ "${#P_IDX[@]}" -le 1 ]; then
+    flash "That is the last agent. To end the fleet: tmux kill-session -t $SESSION"
+    return
+  fi
+  view_begin
+  echo -e "${BOLD}Remove an agent${NC}"
+  echo ""
+  idx=$(pick_agent)
+  if [ -n "$idx" ]; then
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+      if [ "${P_IDX[$i]}" = "$idx" ]; then
+        pos=$((i + 1))
+        state="${A_STATE[$i]}"
+      fi
+    done
+    echo ""
+    echo -e "  ${BOLD}$(agent_name "$idx" "$pos")${NC} is ${state:-idle}."
+    if [ "$state" = "working" ] || [ "$state" = "waiting" ]; then
+      echo -e "  ${YELLOW}It is in the middle of something, which will be cut off.${NC}"
+    fi
+    echo -e "${DIM}  Its pane closes. Files it changed, and its worktree if it has one, stay.${NC}"
+    echo ""
+    echo -ne "  Remove it? ${CYAN}y${NC} to remove, any other key to keep: "
+    read -r -n 1 answer
+    echo ""
+    if [ "$answer" = "y" ]; then
+      if out=$("$BIN_DIR/fleet" remove "$idx" --session "$SESSION" 2>&1); then
+        flash "${GREEN}$(head -n 1 <<< "$out")${NC}"
+      else
+        flash "${RED}$(head -n 1 <<< "$out")${NC}"
+      fi
     fi
   fi
   view_end
@@ -802,6 +950,119 @@ view_tasks() {
         ;;
     esac
   done
+  view_end
+}
+
+# Ask which repo when the agents work in more than one. Prints its position.
+pick_repo() {
+  local i pick
+  if [ "${#REPO_TOP[@]}" -eq 1 ]; then
+    echo 0
+    return
+  fi
+  for ((i = 0; i < ${#REPO_TOP[@]}; i++)); do
+    echo -e "  ${CYAN}[$((i + 1))]${NC}  ${REPO_TOP[$i]}" >&2
+  done
+  echo "" >&2
+  echo -ne "  Repo number (or ${DIM}q${NC} to cancel): " >&2
+  read -r -n 1 pick
+  echo "" >&2
+  if ! [[ "$pick" =~ ^[1-9]$ ]] || [ "$pick" -gt "${#REPO_TOP[@]}" ]; then
+    return 1
+  fi
+  echo $((pick - 1))
+}
+
+open_pr() {
+  local r=0 num="" st="" checks="" review="" url=""
+  if [ "${#REPO_TOP[@]}" -eq 0 ]; then
+    flash "Agents are not inside a git repo"
+    return
+  fi
+  if [ "${#REPO_TOP[@]}" -gt 1 ]; then
+    view_begin
+    echo -e "${BOLD}Open pull request${NC}"
+    echo ""
+    r=$(pick_repo) || r=""
+    view_end
+    [ -n "$r" ] || return
+  fi
+  [ -f "${REPO_PR[$r]}" ] && read -r num st checks review url < "${REPO_PR[$r]}"
+  : "$st" "$checks" "$review"
+  if ! [[ "$num" =~ ^[0-9]+$ ]] || ! [[ "$url" =~ ^https://[^[:space:]]+$ ]]; then
+    flash "No pull request found for this branch"
+    return
+  fi
+  if command -v open >/dev/null 2>&1; then
+    open "$url" >/dev/null 2>&1
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" >/dev/null 2>&1 &
+  fi
+  flash "Opened PR #$num"
+}
+
+# Write a markdown digest of the whole session and print its path.
+write_digest() {
+  local dir file i idx pos started top file_t r branch rest
+  dir="${XDG_DATA_HOME:-$HOME/.local/share}/panefleet/digests"
+  mkdir -p "$dir" || return 1
+  file="$dir/$(tr -c 'A-Za-z0-9._-' '-' <<< "${FLEET_NAME:-$SESSION}" | sed 's/-*$//')-$(date +%Y%m%d-%H%M).md"
+  started=$(tmux display-message -t "$SESSION" -p '#{session_created}' 2>/dev/null)
+  {
+    echo "# Fleet digest: ${FLEET_NAME:-$SESSION}"
+    echo ""
+    echo "Session \`$SESSION\`, written $(date '+%Y-%m-%d %H:%M')."
+    echo ""
+    for ((r = 0; r < ${#REPO_TOP[@]}; r++)); do
+      top="${REPO_TOP[$r]}"
+      read -r branch rest <<< "${REPO_SUM[$r]}"
+      : "$rest"
+      echo "## Repo: ${top##*/} (\`${branch:-?}\`)"
+      echo ""
+      echo "Commits since the fleet started:"
+      echo ""
+      if [[ "$started" =~ ^[0-9]+$ ]]; then
+        # shellcheck disable=SC2016  # backticks are markdown, not a command
+        git -C "$top" log --all --since="@$started" --format='- `%h` %s (%an)' 2>/dev/null | head -n 50
+      fi
+      echo ""
+      echo "Uncommitted changes:"
+      echo ""
+      echo '```'
+      git -C "$top" status --short 2>/dev/null | head -n 40
+      echo '```'
+      echo ""
+    done
+    for ((i = 0; i < ${#P_IDX[@]}; i++)); do
+      idx="${P_IDX[$i]}"
+      pos=$((i + 1))
+      echo "## Agent $pos: $(agent_name "$idx" "$pos")"
+      echo ""
+      if [ "${U_SID[$idx]}" = "${A_SID[$i]}" ] && [ -n "${U_CTX[$idx]}" ]; then
+        echo "Tokens: context $(fleet_tokens "${U_CTX[$idx]}"), written $(fleet_tokens "${U_OUT[$idx]}")."
+        echo ""
+      fi
+      if file_t=$(fleet_claude_transcript_by_id "${A_SID[$i]}"); then
+        fleet_digest_agent "$file_t"
+      else
+        echo "_No transcript found for this pane._"
+      fi
+      echo ""
+    done
+  } > "$file"
+  echo "$file"
+}
+
+view_digest() {
+  local file
+  view_begin
+  echo -e "${DIM}  Writing digest...${NC}"
+  if file=$(write_digest); then
+    less -R "$file"
+    flash "Digest saved: $file"
+  else
+    flash "${RED}Could not write the digest${NC}"
+  fi
   view_end
 }
 
@@ -1084,11 +1345,23 @@ while true; do
     p)
       view_prompt
       ;;
+    a)
+      view_add
+      ;;
+    x)
+      view_remove
+      ;;
     y)
       view_approve
       ;;
     t)
       view_tasks
+      ;;
+    o)
+      open_pr
+      ;;
+    D)
+      view_digest
       ;;
     n)
       if [ "$(cat "$NOTIFY_FILE" 2>/dev/null)" = "on" ]; then
