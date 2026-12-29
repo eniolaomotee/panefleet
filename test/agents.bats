@@ -20,6 +20,8 @@ setup() {
   . "$ROOT/lib/claude.sh"
   # shellcheck source=../lib/notify.sh
   . "$ROOT/lib/notify.sh"
+  # shellcheck source=../lib/queue.sh
+  . "$ROOT/lib/queue.sh"
 }
 
 teardown() {
@@ -97,6 +99,31 @@ JSONL
   [ "$(cat "$WORK/note.txt")" = 'api: Agent-1 needs you|say "hi"; rm -rf $HOME' ]
 }
 
+@test "queue: add, list, pop in order, take by number" {
+  Q="$WORK/tasks"
+  [ "$(fleet_queue_count "$Q")" = "0" ]
+  run fleet_queue_pop "$Q"
+  [ "$status" -ne 0 ]
+
+  fleet_queue_add "$Q" "first task"
+  fleet_queue_add "$Q" "  second
+task  "
+  fleet_queue_add "$Q" "third task"
+  run fleet_queue_add "$Q" "   "
+  [ "$status" -ne 0 ]
+  [ "$(fleet_queue_count "$Q")" = "3" ]
+  [ "$(fleet_queue_list "$Q" | sed -n 2p)" = "2	second task" ]
+
+  [ "$(fleet_queue_take "$Q" 2)" = "second task" ]
+  [ "$(fleet_queue_pop "$Q")" = "first task" ]
+  [ "$(fleet_queue_count "$Q")" = "1" ]
+  run fleet_queue_take "$Q" 5
+  [ "$status" -ne 0 ]
+  run fleet_queue_take "$Q" "1;x"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$Q")" = "third task" ]
+}
+
 # A private tmux server with a monitor pane and one agent pane in a git repo.
 # The agent's screen looks idle. Sets SESSION, REPO, PANE (the agent's id).
 start_agent_fleet() {
@@ -135,6 +162,16 @@ start_agent_fleet() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"[1] ○ idle"* ]]
   [[ "$output" != *"ctx "* ]]
+}
+
+@test "monitor --once: the queue is counted and never handed out by a single frame" {
+  start_agent_fleet
+  export FLEET_TASKS="$WORK/tasks"
+  fleet_queue_add "$FLEET_TASKS" "write the docs"
+  run "$BIN/fleet-monitor" "$SESSION" --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 queued"* ]]
+  [ "$(fleet_queue_count "$FLEET_TASKS")" = "1" ]
 }
 
 @test "y answers a waiting agent and p types a prompt into its pane" {
